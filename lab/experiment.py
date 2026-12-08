@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps, __version__ as pillow_version
 
-from .engines import Engine, difference_mask, run_pipeline
+from .engines import Engine, difference_mask, run_pipeline, validate_image
+from .baidu import BaiduEngine
 from dataclasses import asdict
 from .cancellation import ProcessingCancelled, check_cancel
 from .preprocess import resize_for_processing
@@ -61,14 +62,20 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             started = time.perf_counter()
             notify("processing")
             check_cancel(cancel)
-            result = run_pipeline(image, [engine], notify if progress else None, cancel=cancel)
+            cloud = isinstance(engine, BaiduEngine)
+            if cloud:
+                result = engine.run_with_progress(image, notify if progress else None, cancel=cancel)
+                validate_image(result.image)
+            else:
+                result = run_pipeline(image, [engine], notify if progress else None, cancel=cancel)
             check_cancel(cancel)
             elapsed = time.perf_counter() - started
             notify("exporting")
-            changed = difference_mask(image, result.image)
+            changed = None if cloud else difference_mask(image, result.image)
             page.mkdir()
             for name, array in (("original", image), ("result", result.image), ("mask", result.mask), ("changed", changed)):
-                Image.fromarray(array).save(page / f"{name}.png")
+                if array is not None:
+                    Image.fromarray(array).save(page / f"{name}.png")
             for name, array in (result.diagnostics or {}).items():
                 if name == "score":
                     np.save(page / "score.npy", array, allow_pickle=False)
@@ -83,10 +90,11 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
                 "page": page.name, "source_name": path.name, "source_sha256": digest,
                 "engine": engine.name, "parameters": json.loads(json.dumps(engine.metadata() if hasattr(engine, "metadata") else asdict(engine), allow_nan=False)),
                 "width": image.shape[1], "height": image.shape[0],
+                "output_width": result.image.shape[1], "output_height": result.image.shape[0],
                 "source_width": original_width, "source_height": original_height, "max_edge": max_edge,
                 "performance": result.performance,
-                "seconds": round(elapsed, 6), "mask_pixels": int(np.count_nonzero(result.mask)),
-                "changed_pixels": int(np.count_nonzero(changed)), "opencv": cv2.__version__,
+                "seconds": round(elapsed, 6), "mask_pixels": int(np.count_nonzero(result.mask)) if result.mask is not None else None,
+                "changed_pixels": int(np.count_nonzero(changed)) if changed is not None else None, "opencv": cv2.__version__,
                 "numpy": np.__version__, "pillow": pillow_version, "status": "ok",
             }
             (page / "metadata.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -114,7 +122,7 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
 
 
 def preview(page: Path, x: float, y: float, zoom: float, mask_kind: str):
-    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input", "color_mask", "color_result", "ai_mask"}:
+    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input", "color_mask", "color_result", "ai_mask", "api_input"}:
         raise ValueError("Unknown mask")
     images = []
     for name in ("original", "result", mask_kind):

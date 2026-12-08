@@ -8,7 +8,7 @@ import numpy as np
 @dataclass(frozen=True)
 class ErasureResult:
     image: np.ndarray
-    mask: np.ndarray
+    mask: np.ndarray | None
     performance: dict | None = None
     diagnostics: dict | None = None
 

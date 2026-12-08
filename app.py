@@ -10,6 +10,7 @@ import gradio as gr
 import numpy as np
 
 from lab.engines import ColorEngine
+from lab.baidu import BaiduEngine
 from lab.ai_engine import StraidrEngine, stop_active_workers, gpu_validated
 from lab.lifecycle import cleanup_instances
 from lab.experiment import preview, run_batch, load_image
@@ -71,7 +72,7 @@ def effective_methods(methods):
 
 def preview_stages(files, max_edge, engine_name, use_color, colors, strength, dilation,
                    color_method, methods, window, offset, k):
-    if not files:
+    if not files or engine_name == "baidu-v2":
         return None, None, [], ""
     try:
         image = resize_for_processing(load_image(Path(files[0])), int(max_edge))
@@ -105,13 +106,17 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
 
 
 def visible_settings(engine_name, use_color, device, methods):
-    ai = engine_name != "opencv"
+    ai = engine_name in ("straidr", "strnet2")
     return (gr.update(visible=ai), gr.update(visible=ai),
-            gr.update(visible=not ai or use_color), gr.update(visible=ai),
+            gr.update(visible=engine_name == "opencv" or (ai and use_color)), gr.update(visible=ai),
             gr.update(visible=ai and device != "gpu"),
             gr.update(visible=ai and any(m in (methods or []) for m in ("adaptive", "sauvola"))),
             gr.update(visible=ai and "adaptive" in (methods or [])),
             gr.update(visible=ai and "sauvola" in (methods or [])))
+
+
+def cloud_visibility(engine_name):
+    return gr.update(visible=engine_name == "baidu-v2")
 
 
 def selected_page(state, selected):
@@ -144,7 +149,8 @@ def progress_reporter(progress):
         elapsed = int(now - started)
         label = f"第 {page}/{pages} 张 · "
         fraction = (page - 1) / pages
-        labels = {"reading": "读取图片", "processing": "准备处理", "color": "彩笔预擦除", "loading": "加载 AI 模型",
+        labels = {"reading": "读取图片", "processing": "准备处理", "color": "彩笔预擦除", "cloud_encode": "准备百度上传图片", "cloud_auth": "百度鉴权",
+                  "cloud_request": "百度云端处理（已提交后可能计费）", "loading": "加载 AI 模型",
                   "saving": "写入 AI 输出", "exporting": "保存图片及 Mask",
                   "page_done": "本页完成", "page_error": "本页失败",
                   "archive": "生成 ZIP", "complete": "处理结束", "cancelled": "已取消"}
@@ -173,7 +179,7 @@ def progress_reporter(progress):
     return report
 
 
-def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, progress=gr.Progress()):
+def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress()):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
@@ -198,6 +204,10 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
             comparison_engines = [candidate for _, candidate in pairs]
         elif engine_name == "opencv":
             engine = make_color_engine(colors, strength, dilation, color_method)
+        elif engine_name == "baidu-v2":
+            engine = BaiduEngine(api_key or os.environ.get("BAIDU_OCR_API_KEY", ""),
+                                 secret_key or os.environ.get("BAIDU_OCR_SECRET_KEY", ""),
+                                 detect_edges=bool(cloud_edges), orient=bool(cloud_orient), consent=bool(cloud_consent))
         else:
             raise ValueError("Unknown engine")
         folder, rows, archive = run_batch(paths, engine, ROOT, progress=progress_reporter(progress),
@@ -213,7 +223,9 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
     table = [[r["page"], r["source_name"], r["status"], (r.get("performance") or {}).get("device", r.get("engine", "")),
               (r.get("parameters") or {}).get("preprocessing", ""),
               "开启" if (r.get("parameters") or {}).get("color_preerase") else "—", r.get("seconds"), (r.get("performance") or {}).get("model_load_seconds"), (r.get("performance") or {}).get("inference_seconds"),
-              (r.get("performance") or {}).get("tiles"), r.get("mask_pixels"), r.get("changed_pixels"), r.get("error", "")] for r in rows]
+              (r.get("performance") or {}).get("tiles"), r.get("mask_pixels"), r.get("changed_pixels"), (r.get("performance") or {}).get("api_seconds"),
+              (r.get("performance") or {}).get("log_id"),
+              (f"{r.get('output_width')}×{r.get('output_height')}" if r.get("output_width") else ""), r.get("error", "")] for r in rows]
     status = f"{'已取消' if any(r['status'] in ('cancelled', 'skipped') for r in rows) else '处理结束'} · 成功 {len(pages)}/{len(rows)} 页"
     return state, gr.update(choices=pages, value=selected), str(archive), table, *show_page(state, selected, x, y, zoom, kind), status
 
@@ -223,9 +235,19 @@ def build_app():
         gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
         files = gr.File(label="选择图片（最多 20 张）", file_count="multiple", file_types=["image"], type="filepath")
-        engine_name = gr.Radio([("AI STRAIDR", "straidr"), ("AI STRnet2（需安装第二模型）", "strnet2"), ("OpenCV 红蓝笔", "opencv")], value="straidr", label="处理引擎")
+        engine_name = gr.Radio([("AI STRAIDR", "straidr"), ("AI STRnet2（需安装第二模型）", "strnet2"), ("OpenCV 红蓝笔", "opencv"), ("百度文档去手写 V2（联网）", "baidu-v2")], value="straidr", label="处理引擎")
         max_edge = gr.Radio([("原始分辨率", 0), ("高清 2400", 2400), ("标准 1600", 1600), ("快速 1200", 1200)],
                             value=0, label="处理最长边（缩小会降低输出分辨率）")
+        with gr.Column(visible=False) as cloud_settings:
+            gr.Markdown("百度云端处理：每页一次请求，可能消耗额度或产生费用。仅点击执行且确认授权后上传；不使用本地 AI / OpenCV 参数。")
+            with gr.Row():
+                api_key = gr.Textbox(label="百度 OCR 应用 API Key（可用环境变量）", type="password")
+                secret_key = gr.Textbox(label="百度 OCR 应用 Secret Key（可用环境变量）", type="password")
+            with gr.Row():
+                cloud_edges = gr.Checkbox(value=False, label="百度自动去除文档边缘（可能改变尺寸）")
+                cloud_orient = gr.Checkbox(value=False, label="百度方向转正")
+            cloud_consent = gr.Checkbox(value=False, label="确认将所选图片上传百度，了解可能扣费")
+            gr.Markdown("图片超过接口限制时自动压缩或缩小，保留实际上传图和原生返回尺寸。百度不返回手写 Mask。取消不会撤销已发送的请求或费用。")
         with gr.Column() as ai_settings:
             with gr.Row():
                 threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
@@ -273,14 +295,14 @@ def build_app():
             zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率")
             x = gr.Slider(0, 100, value=50, label="中心 X (%)")
             y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
-            kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask")], value="mask", label="诊断图类型")
+            kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value="mask", label="诊断图类型")
         with gr.Row():
             original = gr.Image(label="处理前图片", interactive=False, format="png")
             result = gr.Image(label="处理结果", interactive=False, format="png")
             mask = gr.Image(label="诊断图", interactive=False, format="png")
         archive = gr.File(label="下载处理结果 ZIP", interactive=False)
-        table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "预处理", "彩笔预擦除", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "错误"], interactive=False)
-        execute.click(process, [files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full")
+        table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "预处理", "彩笔预擦除", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "云端请求(s)", "百度 log_id", "输出尺寸", "错误"], interactive=False)
+        execute.click(process, [files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full")
         with gr.Accordion("免重新推理：当前结果页重新合成", open=False):
             variant_mode = gr.Radio([("保护模式", "masked"), ("完整模型输出", "full")], value="masked", label="合成方式")
             variant_threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="重新合成阈值")
@@ -290,6 +312,8 @@ def build_app():
                 variant_mask = gr.Image(label="重新合成 Mask", interactive=False, format="png")
             variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）")
             variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
+        engine_name.change(cloud_visibility, engine_name, cloud_settings, queue=False)
+        engine_name.change(lambda: False, None, cloud_consent, queue=False)
         settings_inputs = [engine_name, use_color, device, methods]
         settings_outputs = [ai_settings, pipeline_settings, color_settings, preprocess_settings, threads, window, offset, k]
         for control in settings_inputs:
