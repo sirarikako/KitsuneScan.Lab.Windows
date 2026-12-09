@@ -354,8 +354,8 @@ def build_app():
                     mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
                 with gr.Group():
                     scope_label = gr.Markdown("合成参数将用于下次批量执行。")
-                        mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
-                        threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
+                    mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
+                    threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
                     current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
