@@ -65,6 +65,8 @@ def make_color_engine(colors, strength, dilation, color_method):
 
 
 def effective_methods(methods):
+    if isinstance(methods, str):
+        methods = [methods]
     methods = methods or ["none"]
     if any(method not in METHODS for method in methods):
         raise ValueError("请至少选择一种预处理方式")
@@ -106,8 +108,9 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
         raise gr.Error(str(exc)) from exc
 
 
-def visible_settings(engine_name, use_color, device, methods):
+def visible_settings(engine_name, use_color, device, methods, experiment_methods=None):
     ai = engine_name in ("straidr", "strnet2")
+    methods = set(effective_methods(methods)) | set(experiment_methods or [])
     return (gr.update(visible=ai), gr.update(visible=ai),
             gr.update(visible=engine_name == "opencv" or (ai and use_color)), gr.update(visible=ai),
             gr.update(visible=ai and device != "gpu"),
@@ -234,6 +237,16 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
     return state, gr.update(choices=[("下次批量执行", BATCH_SCOPE)] + [(p, p) for p in pages], value=selected or BATCH_SCOPE), str(archive), table, *show_page(state, selected, x, y, zoom, kind), status
 
 
+def process_experiment(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress()):
+    if engine_name not in ("straidr", "strnet2"):
+        raise gr.Error("多方案对比仅支持本地 AI 引擎")
+    return process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=progress)
+
+
+def preview_experiment(*args):
+    return preview_stages(*args)[2]
+
+
 def workspace_policy(state, selected):
     return (state or {}).get("policies", {}).get(selected)
 
@@ -341,8 +354,9 @@ def build_app():
                     with gr.Row():
                         strength = gr.Slider(0, 100, value=50, step=1, label="识别灵敏度")
                         dilation = gr.Slider(0, 3, value=0, step=1, label="Mask 扩张（像素）")
-                with gr.Accordion("文档预处理与方案对比", open=True) as preprocess_settings:
-                    methods = gr.CheckboxGroup(PREPROCESS_CHOICES, value=["none"], label="选择预处理（单项执行，多项分别对比；总任务最多20）")
+                with gr.Accordion("文档预处理", open=True) as preprocess_settings:
+                    methods = gr.Dropdown(PREPROCESS_CHOICES, value="none", label="普通处理的预处理算法")
+                    gr.Markdown("多算法对照请使用实验测试；两者共享窗口、偏移和 k。")
                     with gr.Row():
                         window = gr.Slider(11, 151, step=2, value=51, label="局部窗口（自适应 / Sauvola）", visible=False)
                         offset = gr.Slider(0, 30, step=1, value=10, label="自适应阈值偏移", visible=False)
@@ -368,7 +382,6 @@ def build_app():
                     zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率")
                     x = gr.Slider(0, 100, value=50, label="中心 X (%)")
                     y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
-                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value="mask", label="初始运行诊断图（不随重合成改变）")
                 reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value="model_input", label="比较基准")
                 comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value="side", label="查看方式")
                 with gr.Row() as side_views:
@@ -379,11 +392,12 @@ def build_app():
                 with gr.Group():
                     scope_label = gr.Markdown("合成参数将用于下次批量执行。")
                     mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
-                    threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
+                    threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）")
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
                 with gr.Accordion("诊断图与掩膜", open=False):
+                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value="mask", label="初始运行诊断图（不随重合成改变）")
                     with gr.Row():
                         mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
                         current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
@@ -395,23 +409,37 @@ def build_app():
                     color_mask = gr.Image(label="彩笔 Mask 预览", interactive=False, format="png")
                 input_preview = gr.Gallery(label="首张图片各方案模型输入预览", columns=3, object_fit="contain", format="png")
             with gr.Tab("实验测试"):
+                with gr.Group() as experiment_settings:
+                    gr.Markdown("### 多预处理方案对比\n每张图片按所选算法分别推理；图片数 × 方案数不超过20。使用下次批量执行的合成参数及侧栏共享配置。")
+                    experiment_methods = gr.CheckboxGroup(PREPROCESS_CHOICES, value=["none"], label="实验预处理方案")
+                    with gr.Row():
+                        experiment_preview = gr.Button("预览各方案（无需 AI）")
+                        experiment_execute = gr.Button("开始多方案对比", variant="primary")
+                    experiment_gallery = gr.Gallery(label="首张图片各实验方案模型输入", columns=3, object_fit="contain", format="png")
                 table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "预处理", "彩笔预擦除", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "云端请求(s)", "百度 log_id", "输出尺寸", "错误"], interactive=False)
             with gr.Tab("运行诊断"):
                 gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
-        execution = execute.click(process, [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full", concurrency_id="workspace")
+        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent]
+        process_outputs = [state, page, archive, table, original, result, mask, status]
+        execution = execute.click(process, process_inputs, process_outputs, concurrency_limit=1, show_progress="full", concurrency_id="workspace")
+        experiment_inputs = [experiment_methods if control is methods else control for control in process_inputs]
+        experiment_execution = experiment_execute.click(process_experiment, experiment_inputs, process_outputs,
+                                                        concurrency_limit=1, show_progress="full", concurrency_id="workspace")
         engine_name.change(cloud_visibility, engine_name, cloud_settings, queue=False)
         engine_name.change(lambda: False, None, cloud_consent, queue=False)
-        settings_inputs = [engine_name, use_color, device, methods]
+        settings_inputs = [engine_name, use_color, device, methods, experiment_methods]
         settings_outputs = [ai_settings, pipeline_settings, color_settings, preprocess_settings, threads, window, offset, k]
         for control in settings_inputs:
             control.change(visible_settings, settings_inputs, settings_outputs, queue=False)
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, runtime_settings, queue=False)
-        # Empty selection resets to the explicit no-preprocessing baseline.
-        methods.input(lambda chosen: chosen or ["none"], methods, methods, queue=False)
+        engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, experiment_settings, queue=False)
+        # Empty experiment selection resets to the explicit no-preprocessing baseline.
+        experiment_methods.input(lambda chosen: chosen or ["none"], experiment_methods, experiment_methods, queue=False)
         inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k]
         outputs = [color_mask, color_preview, input_preview, color_status]
         preview_btn.click(preview_stages, inputs, outputs, queue=False)
+        experiment_preview.click(preview_experiment, [experiment_methods if control is methods else control for control in inputs], experiment_gallery, queue=False)
         for control in (files, max_edge, engine_name, use_color, colors, color_method, methods):
             control.change(preview_stages, inputs, outputs, queue=False)
         for control in (window, offset, k, strength, dilation):
@@ -421,6 +449,7 @@ def build_app():
         workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind]
         workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
         execution.success(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace")
+        experiment_execution.success(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace")
         page.input(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace", trigger_mode="multiple")
         # Use user-only mode events to avoid applying a previous page's policy on programmatic recall.
         policy_inputs = [state, page, batch_threshold, batch_mode, mode, threshold, reference, x, y, zoom, kind]
