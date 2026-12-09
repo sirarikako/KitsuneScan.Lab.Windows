@@ -238,18 +238,40 @@ def workspace_policy(state, selected):
     return (state or {}).get("policies", {}).get(selected)
 
 
+def comparison_pair(left, right):
+    """Never overlay different grids or silently resize diagnostic pixels."""
+    if left is None or right is None:
+        return None, ""
+    if left.size != right.size:
+        return None, "两图尺寸不同，请使用并排比较（不进行强制拉伸）。"
+    return (left.convert("RGB"), right.convert("RGB")), ""
+
+
 def workspace_render(state, selected, reference, x, y, zoom, kind):
     original, result, diagnostic = show_page(state, selected, x, y, zoom, kind)
     policy = workspace_policy(state, selected)
-    if policy is None:
-        return original, result, diagnostic, None
-    path = selected_page(state, selected)
-    if reference != "original":
-        _, _, chosen = preview(path, x, y, zoom, reference)
-        if chosen is not None:
-            original = chosen
-    result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom)
-    return original, result, diagnostic, current_mask
+    current_mask = None
+    notice = ""
+    if policy is not None:
+        path = selected_page(state, selected)
+        if reference != "original":
+            _, _, chosen = preview(path, x, y, zoom, reference)
+            if chosen is not None:
+                original = chosen
+            else:
+                notice = "所选基准未生成，当前显示处理前原图。"
+        result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom)
+    elif original is not None and reference != "original":
+        notice = "当前引擎没有本地 AI 模型输入，显示处理前原图。"
+    pair, mismatch = comparison_pair(original, result)
+    # Cloud output may have changed geometry even when the preview crop has equal size.
+    if original is not None and policy is None:
+        path = selected_page(state, selected)
+        import json
+        meta = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
+        if meta.get("engine") == "baidu-v2":
+            pair, mismatch = None, "云端结果可能改变文档几何，仅支持并排比较。"
+    return original, result, diagnostic, current_mask, pair, " ".join(filter(None, (notice, mismatch)))
 
 
 def workspace_select(state, selected, batch_threshold, batch_mode, reference, x, y, zoom, kind):
@@ -268,7 +290,7 @@ def workspace_select(state, selected, batch_threshold, batch_mode, reference, x,
 def workspace_adjust(state, selected, batch_threshold, batch_mode, mode, threshold, reference, x, y, zoom, kind):
     if selected == BATCH_SCOPE or not selected:
         return (state, float(threshold), mode, "合成参数将用于下次批量执行。",
-                None, None, None, None, None)
+                None, None, None, None, None, "", None)
     if workspace_policy(state, selected) is None:
         return (state, batch_threshold, batch_mode, f"{selected} 不支持重新合成。",
                 *workspace_render(state, selected, reference, x, y, zoom, kind), None)
@@ -348,18 +370,23 @@ def build_app():
                     y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
                     kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value="mask", label="初始运行诊断图（不随重合成改变）")
                 reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value="model_input", label="比较基准")
-                with gr.Row():
-                    original = gr.Image(label="比较基准", interactive=False, format="png")
-                    result = gr.Image(label="当前合成结果 / 处理结果", interactive=False, format="png")
-                    mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
+                comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value="side", label="查看方式")
+                with gr.Row() as side_views:
+                    original = gr.Image(label="比较基准", interactive=False, format="png", height=560)
+                    result = gr.Image(label="当前合成结果 / 处理结果", interactive=False, format="png", height=560)
+                wipe = gr.ImageSlider(label="比较基准 / 当前结果", interactive=False, format="png", visible=False, max_height=700)
+                comparison_notice = gr.Markdown("")
                 with gr.Group():
                     scope_label = gr.Markdown("合成参数将用于下次批量执行。")
                     mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
                     threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
-                    current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
-                archive = gr.File(label="下载处理结果 ZIP", interactive=False)
+                archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
+                with gr.Accordion("诊断图与掩膜", open=False):
+                    with gr.Row():
+                        mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
+                        current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
             with gr.Tab("预处理预览"):
                 preview_btn = gr.Button("刷新预览（无需 AI）")
                 color_status = gr.Textbox(label="颜色识别统计", interactive=False)
@@ -389,21 +416,23 @@ def build_app():
             control.change(preview_stages, inputs, outputs, queue=False)
         for control in (window, offset, k, strength, dilation):
             control.release(preview_stages, inputs, outputs, queue=False)
+        comparison_mode.input(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
+                              comparison_mode, [side_views, wipe], queue=False)
         workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind]
-        workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, variant_zip]
+        workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
         execution.success(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace")
-        page.input(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace")
+        page.input(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace", trigger_mode="multiple")
         # Use user-only mode events to avoid applying a previous page's policy on programmatic recall.
         policy_inputs = [state, page, batch_threshold, batch_mode, mode, threshold, reference, x, y, zoom, kind]
-        policy_outputs = [state, batch_threshold, batch_mode, scope_label, original, result, mask, current_mask, variant_zip]
-        mode.input(workspace_adjust, policy_inputs, policy_outputs, concurrency_id="workspace")
-        threshold.release(workspace_adjust, policy_inputs, policy_outputs, concurrency_id="workspace")
+        policy_outputs = [state, batch_threshold, batch_mode, scope_label, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
+        mode.input(workspace_adjust, policy_inputs, policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
+        threshold.release(workspace_adjust, policy_inputs, policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
         variant_save.click(workspace_save, [state, page], variant_zip, concurrency_id="workspace")
         cancel_button.click(cancel_current, outputs=status, queue=False, show_progress="hidden")
         for control in (reference, kind):
-            control.input(workspace_render, [state, page, reference, x, y, zoom, kind], [original, result, mask, current_mask], concurrency_id="workspace")
+            control.input(workspace_render, [state, page, reference, x, y, zoom, kind], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
         for control in (x, y, zoom):
-            control.release(workspace_render, [state, page, reference, x, y, zoom, kind], [original, result, mask, current_mask], concurrency_id="workspace")
+            control.release(workspace_render, [state, page, reference, x, y, zoom, kind], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
     return demo.queue()
 
 
