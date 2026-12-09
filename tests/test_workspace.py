@@ -47,3 +47,29 @@ def test_workspace_has_native_comparison_and_sidebar():
     demo = app.build_app()
     assert any(isinstance(block, gr.Sidebar) for block in demo.blocks.values())
     assert any(isinstance(block, gr.ImageSlider) for block in demo.blocks.values())
+
+
+def test_single_and_experiment_methods_use_same_ordered_pipeline():
+    assert app.effective_methods("adaptive") == ["adaptive"]
+    assert app.effective_methods(["sauvola", "adaptive", "adaptive"]) == ["adaptive", "sauvola"]
+    assert app.effective_methods([]) == ["none"]
+    settings = app.visible_settings("strnet2", False, "cpu", "none", ["adaptive", "sauvola"])
+    assert all(settings[i]["visible"] for i in (5, 6, 7))
+    settings = app.visible_settings("opencv", False, "cpu", "adaptive", ["sauvola"])
+    assert not any(settings[i]["visible"] for i in (5, 6, 7))
+
+
+def test_experiment_cannot_dispatch_cloud_or_opencv(monkeypatch):
+    import gradio as gr
+    import pytest
+    called = []
+    monkeypatch.setattr(app, "process", lambda *args, **kwargs: called.append(args))
+    # Signature mirrors process; no network or model is launched.
+    args = [None] * 27
+    args[1] = "baidu-v2"
+    with pytest.raises(gr.Error):
+        app.process_experiment(*args)
+    assert called == []
+    args[1] = "strnet2"
+    app.process_experiment(*args)
+    assert len(called) == 1
