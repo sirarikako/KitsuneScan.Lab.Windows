@@ -17,6 +17,7 @@ from lab.lifecycle import cleanup_instances
 from lab.experiment import preview, preview_image, run_batch, load_image
 from lab.preprocess import preprocess, resize_for_processing, METHODS
 from lab.recompose import preview_cached, export_cached
+from lab.preferences import LabPreferences, DEFAULTS, valid_value
 
 ROOT = Path(__file__).resolve().parent / "results"
 BATCH_SCOPE = "__batch__"
@@ -441,7 +442,71 @@ SLIDER_KEYBOARD_JS = """
 """
 
 
-def build_app():
+# This order also defines the UI callback output contract; batch defaults
+# are server-side state, not the values currently shown for a result page.
+PREFERENCE_CONTROLS = tuple(key for key in DEFAULTS if key not in ("batch_mode", "batch_threshold"))
+
+
+def environment_warning(engine_name, device):
+    if engine_name not in ("straidr", "strnet2"):
+        return ""
+    label = "STRnet2" if engine_name == "strnet2" else "STRAIDR"
+    if device == "gpu" and not gpu_validated(engine_name):
+        return f"⚠ {label} 的 GPU 环境未通过验证；不会自动降级，请先验证或明确选择其他设备。"
+    try:
+        # python() checks the installed environment, source, weight and manifest.
+        # It does not run inference or download anything.
+        StraidrEngine(name=engine_name, device=device).python()
+    except (OSError, RuntimeError, ValueError):
+        return f"⚠ {label} 模型或运行环境不可用；请先完成对应模型安装，或明确选择其他引擎/设备。"
+    return ""
+
+
+def preference_ui_values(values, state, selection, recalled, x, y, zoom):
+    """Reset/load UI defaults without writing a result policy or clearing a batch."""
+    controls = tuple(values[key] for key in PREFERENCE_CONTROLS)
+    selected = decode_page(state, selection)
+    if selected == BATCH_SCOPE and scope_matches(state, selection, recalled):
+        mode, threshold = values["batch_mode"], values["batch_threshold"]
+    else:
+        mode, threshold = gr.skip(), gr.skip()
+    # Change visual defaults on the current page, but keep its independent policy.
+    if scope_matches(state, selection, recalled) and selected != BATCH_SCOPE:
+        views = workspace_render(state, selected, values["reference"], x, y, zoom, values["kind"])
+    else:
+        views = skipped(6)
+    return (*controls, values["batch_threshold"], values["batch_mode"], mode, threshold,
+            False, *views)
+
+
+def persist_preference(store, key, value):
+    try:
+        store.update({key: value})
+        return "本地参数已自动保存"
+    except (OSError, ValueError):
+        return "本地参数保存失败；当前设置仍可使用，重启后可能恢复上次值。"
+
+
+def adjust_with_preferences(store, field, state, selection, recalled,
+                            batch_threshold, batch_mode, value, reference, x, y, zoom, kind):
+    # Canonicalize number-box input with the same strict range/step rule as the store.
+    key = "batch_mode" if field == "mode" else "batch_threshold"
+    if value != valid_value(key, value) or isinstance(value, bool):
+        return (*skipped(11), gr.skip())
+    result = adjust_field(state, selection, recalled, batch_threshold, batch_mode, value,
+                          field, reference, x, y, zoom, kind)
+    # Only a successfully accepted edit of the next-batch defaults persists.
+    # Current-page policy edits never modify the saved defaults.
+    if selection == BATCH_SCOPE and scope_matches(state, selection, recalled):
+        changed = result[2] if field == "mode" else result[1]
+        if not isinstance(changed, dict):
+            return (*result, persist_preference(store, key, changed))
+    return (*result, gr.skip())
+
+
+def build_app(preferences_path=None):
+    store = LabPreferences(preferences_path if preferences_path is not None else ROOT / "lab_preferences.json")
+    defaults = store.load()
     with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab", js=SLIDER_KEYBOARD_JS) as demo:
         gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
@@ -450,53 +515,56 @@ def build_app():
         pending_table = gr.State()
         pending_status = gr.State()
         recalled_scope = gr.Textbox(value=scope_key(None, BATCH_SCOPE), visible=False)
-        batch_threshold = gr.State(0.5)
-        batch_mode = gr.State("full")
+        batch_threshold = gr.State(defaults["batch_threshold"])
+        batch_mode = gr.State(defaults["batch_mode"])
         with gr.Sidebar(open=True, width=380):
             with gr.Accordion("01 图片与模型", open=True):
                 files = gr.File(label="选择图片（最多 20 张）", file_count="multiple", file_types=["image"], type="filepath")
-                engine_name = gr.Radio([("AI STRAIDR", "straidr"), ("AI STRnet2（需安装第二模型）", "strnet2"), ("OpenCV 红蓝笔", "opencv"), ("百度文档去手写 V2（联网）", "baidu-v2")], value="straidr", label="处理引擎")
+                engine_name = gr.Radio([("AI STRAIDR", "straidr"), ("AI STRnet2（需安装第二模型）", "strnet2"), ("OpenCV 红蓝笔", "opencv"), ("百度文档去手写 V2（联网）", "baidu-v2")], value=defaults["engine_name"], label="处理引擎")
             with gr.Accordion("02 图像尺寸", open=False):
                 max_edge = gr.Radio([("原始分辨率", 0), ("高清 2400", 2400), ("标准 1600", 1600), ("快速 1200", 1200)],
-                                    value=0, label="处理最长边（缩小会降低输出分辨率）")
-            with gr.Column(visible=False) as cloud_settings:
+                                    value=defaults["max_edge"], label="处理最长边（缩小会降低输出分辨率）")
+            with gr.Column(visible=defaults["engine_name"] == "baidu-v2") as cloud_settings:
                 gr.Markdown("百度云端处理：每页一次请求，可能消耗额度或产生费用。仅点击执行且确认授权后上传；不使用本地 AI / OpenCV 参数。")
                 with gr.Row():
                     api_key = gr.Textbox(label="百度 OCR 应用 API Key（可用环境变量）", type="password")
                     secret_key = gr.Textbox(label="百度 OCR 应用 Secret Key（可用环境变量）", type="password")
                 with gr.Row():
-                    cloud_edges = gr.Checkbox(value=False, label="百度自动去除文档边缘（可能改变尺寸）")
-                    cloud_orient = gr.Checkbox(value=False, label="百度方向转正")
+                    cloud_edges = gr.Checkbox(value=defaults["cloud_edges"], label="百度自动去除文档边缘（可能改变尺寸）")
+                    cloud_orient = gr.Checkbox(value=defaults["cloud_orient"], label="百度方向转正")
                 cloud_consent = gr.Checkbox(value=False, label="确认将所选图片上传百度，了解可能扣费")
                 gr.Markdown("图片超过接口限制时自动压缩或缩小，保留实际上传图和原生返回尺寸。百度不返回手写 Mask。取消不会撤销已发送的请求或费用。")
-            with gr.Accordion("03 图像预处理", open=True) as preprocess_group:
-                with gr.Column() as pipeline_settings:
-                    use_color = gr.Checkbox(value=False, label="AI 前先使用 OpenCV 擦除红蓝笔（可选）")
+            with gr.Accordion("03 图像预处理", open=True, visible=defaults["engine_name"] != "baidu-v2") as preprocess_group:
+                with gr.Column(visible=defaults["engine_name"] in ("straidr", "strnet2")) as pipeline_settings:
+                    use_color = gr.Checkbox(value=defaults["use_color"], label="AI 前先使用 OpenCV 擦除红蓝笔（可选）")
                     gr.Markdown("开启：彩笔擦除 → 文档预处理 → AI。关闭：文档预处理 → AI。")
-                with gr.Column(visible=False) as color_settings:
+                with gr.Column(visible=defaults["engine_name"] == "opencv" or (defaults["engine_name"] in ("straidr", "strnet2") and defaults["use_color"])) as color_settings:
                     with gr.Row():
-                        colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=["red", "blue"], label="擦除颜色")
-                        color_method = gr.Radio(COLOR_METHODS, value="combined", label="颜色识别方式")
+                        colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=defaults["colors"], label="擦除颜色")
+                        color_method = gr.Radio(COLOR_METHODS, value=defaults["color_method"], label="颜色识别方式")
                     with gr.Row():
-                        strength = gr.Slider(0, 100, value=50, step=1, label="识别灵敏度")
-                        dilation = gr.Slider(0, 3, value=0, step=1, label="Mask 扩张（像素）")
-                with gr.Accordion("文档预处理", open=True) as preprocess_settings:
-                    methods = gr.Dropdown(PREPROCESS_CHOICES, value="none", label="普通处理的预处理算法")
+                        strength = gr.Slider(0, 100, value=defaults["strength"], step=1, label="识别灵敏度", elem_classes=["lab-commit-slider"])
+                        dilation = gr.Slider(0, 3, value=defaults["dilation"], step=1, label="Mask 扩张（像素）", elem_classes=["lab-commit-slider"])
+                with gr.Accordion("文档预处理", open=True, visible=defaults["engine_name"] in ("straidr", "strnet2")) as preprocess_settings:
+                    methods = gr.Dropdown(PREPROCESS_CHOICES, value=defaults["methods"], label="普通处理的预处理算法")
                     gr.Markdown("多算法对照请使用实验测试；两者共享窗口、偏移和 k。")
                     with gr.Row():
-                        window = gr.Slider(11, 151, step=2, value=51, label="局部窗口（自适应 / Sauvola）", visible=False)
-                        offset = gr.Slider(0, 30, step=1, value=10, label="自适应阈值偏移", visible=False)
-                        k = gr.Slider(0, 0.5, step=0.05, value=0.2, label="Sauvola k", visible=False)
-            with gr.Accordion("04 AI 推理", open=False) as ai_settings:
-                tile = gr.Radio([("256（低内存）", 256), ("512", 512), ("768（实验）", 768), ("1024（实验）", 1024)], value=512, label="AI 分块")
+                        window = gr.Slider(11, 151, step=2, value=defaults["window"], label="局部窗口（自适应 / Sauvola）", visible=defaults['engine_name'] in ('straidr', 'strnet2') and (any(m in (defaults['methods'], *defaults['experiment_methods']) for m in ('adaptive', 'sauvola'))), elem_classes=["lab-commit-slider"])
+                        offset = gr.Slider(0, 30, step=1, value=defaults["offset"], label="自适应阈值偏移", visible=defaults['engine_name'] in ('straidr', 'strnet2') and ('adaptive' in (defaults['methods'], *defaults['experiment_methods'])), elem_classes=["lab-commit-slider"])
+                        k = gr.Slider(0, 0.5, step=0.05, value=defaults["k"], label="Sauvola k", visible=defaults['engine_name'] in ('straidr', 'strnet2') and ('sauvola' in (defaults['methods'], *defaults['experiment_methods'])), elem_classes=["lab-commit-slider"])
+            with gr.Accordion("04 AI 推理", open=False, visible=defaults["engine_name"] in ("straidr", "strnet2")) as ai_settings:
+                tile = gr.Radio([("256（低内存）", 256), ("512", 512), ("768（实验）", 768), ("1024（实验）", 1024)], value=defaults["tile"], label="AI 分块")
                 preset = gr.Radio([("快速（单次推理）", "fast"), ("上游风格（镜像填充＋水平翻转）", "upstream")],
-                                  value="fast", label="AI 推理方式")
-                stitch = gr.Radio([("加权融合（默认）", "blend"), ("中心直接拼接", "crop")], value="blend", label="分块拼接")
-            with gr.Accordion("05 运行环境", open=False) as runtime_settings:
+                                  value=defaults["preset"], label="AI 推理方式")
+                stitch = gr.Radio([("加权融合（默认）", "blend"), ("中心直接拼接", "crop")], value=defaults["stitch"], label="分块拼接")
+            with gr.Accordion("05 运行环境", open=False, visible=defaults["engine_name"] in ("straidr", "strnet2")) as runtime_settings:
                 device = gr.Radio([("自动（已验证 GPU 优先）", "auto"), ("CPU", "cpu"), ("CUDA GPU", "gpu")],
-                                  value="auto", label="AI 推理设备")
+                                  value=defaults["device"], label="AI 推理设备")
                 threads = gr.Dropdown([("自动（最多 8 物理核心）", 0)] + [(str(n), n) for n in (1, 2, 4, 6, 8, 12, 16, 20)],
-                                      value=0, label="CPU 计算线程（GPU 忽略）")
+                                      value=defaults["threads"], label="CPU 计算线程（GPU 忽略）", visible=defaults["device"] != "gpu")
+            preference_notice = gr.Markdown("本地参数自动记忆；不保存凭证、授权或图片路径。")
+            environment_notice = gr.Markdown(environment_warning(defaults["engine_name"], defaults["device"]))
+            reset_preferences = gr.Button("恢复默认参数")
             with gr.Row():
                 execute = gr.Button("执行处理", variant="primary")
                 cancel_button = gr.Button("取消当前处理", variant="stop")
@@ -508,22 +576,22 @@ def build_app():
                     zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率", elem_classes=["lab-commit-slider"])
                     x = gr.Slider(0, 100, value=50, label="中心 X (%)", elem_classes=["lab-commit-slider"])
                     y = gr.Slider(0, 100, value=50, label="中心 Y (%)", elem_classes=["lab-commit-slider"])
-                reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value="model_input", label="比较基准")
-                comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value="side", label="查看方式")
-                with gr.Row() as side_views:
+                reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value=defaults["reference"], label="比较基准")
+                comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value=defaults["comparison_mode"], label="查看方式")
+                with gr.Row(visible=defaults["comparison_mode"] == "side") as side_views:
                     original = gr.Image(label="比较基准", interactive=False, format="png", height=560)
                     result = gr.Image(label="当前合成结果 / 处理结果", interactive=False, format="png", height=560)
-                wipe = gr.ImageSlider(label="比较基准 / 当前结果", interactive=False, format="png", visible=False, max_height=700)
+                wipe = gr.ImageSlider(label="比较基准 / 当前结果", interactive=False, format="png", visible=defaults["comparison_mode"] == "wipe", max_height=700)
                 comparison_notice = gr.Markdown("")
                 with gr.Group():
                     scope_label = gr.Markdown("合成参数将用于下次批量执行。")
-                    mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
-                    threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）", elem_classes=["lab-commit-slider"])
+                    mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value=defaults["batch_mode"], label="AI 输出模式")
+                    threshold = gr.Slider(0.05, 0.95, value=defaults["batch_threshold"], step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）", elem_classes=["lab-commit-slider"])
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
                 with gr.Accordion("诊断图与掩膜", open=False):
-                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value="mask", label="初始运行诊断图（不随重合成改变）")
+                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value=defaults["kind"], label="初始运行诊断图（不随重合成改变）")
                     with gr.Row():
                         mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
                         current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
@@ -535,9 +603,9 @@ def build_app():
                     color_mask = gr.Image(label="彩笔 Mask 预览", interactive=False, format="png")
                 input_preview = gr.Gallery(label="首张图片各方案模型输入预览", columns=3, object_fit="contain", format="png")
             with gr.Tab("实验测试"):
-                with gr.Group() as experiment_settings:
+                with gr.Group(visible=defaults["engine_name"] in ("straidr", "strnet2")) as experiment_settings:
                     gr.Markdown("### 多预处理方案对比\n每张图片按所选算法分别推理；图片数 × 方案数不超过20。使用下次批量执行的合成参数及侧栏共享配置。")
-                    experiment_methods = gr.CheckboxGroup(PREPROCESS_CHOICES, value=["none"], label="实验预处理方案")
+                    experiment_methods = gr.CheckboxGroup(PREPROCESS_CHOICES, value=defaults["experiment_methods"], label="实验预处理方案")
                     with gr.Row():
                         experiment_preview = gr.Button("预览各方案（无需 AI）")
                         experiment_execute = gr.Button("开始多方案对比", variant="primary")
@@ -572,7 +640,7 @@ def build_app():
             control.change(preview_stages, inputs, outputs, queue=False)
         for control in (window, offset, k, strength, dilation):
             control.release(preview_stages, inputs, outputs, queue=False)
-        comparison_mode.input(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
+        comparison_mode.change(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
                               comparison_mode, [side_views, wipe], queue=False)
         workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind]
         workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip, recalled_scope]
@@ -586,14 +654,55 @@ def build_app():
         policy_prefix = [state, page, recalled_scope, batch_threshold, batch_mode]
         view_inputs = [reference, x, y, zoom, kind]
         policy_outputs = [state, batch_threshold, batch_mode, scope_label, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
-        mode.input(adjust_mode, [*policy_prefix, mode, *view_inputs], policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
-        threshold.release(adjust_threshold, [*policy_prefix, threshold, *view_inputs], policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
+        def persisted_mode(*args):
+            return adjust_with_preferences(store, "mode", *args)
+
+        def persisted_threshold(*args):
+            return adjust_with_preferences(store, "threshold", *args)
+
+        mode.input(persisted_mode, [*policy_prefix, mode, *view_inputs], [*policy_outputs, preference_notice], concurrency_id="workspace", trigger_mode="multiple")
+        threshold.release(persisted_threshold, [*policy_prefix, threshold, *view_inputs], [*policy_outputs, preference_notice], concurrency_id="workspace", trigger_mode="multiple")
         variant_save.click(save_scoped, [state, page, recalled_scope], variant_zip, concurrency_id="workspace")
         cancel_button.click(cancel_current, outputs=status, queue=False, show_progress="hidden")
         for control in (reference, kind):
             control.input(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
         for control in (x, y, zoom):
             control.release(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace", trigger_mode="always_last")
+        preference_components = dict(zip(PREFERENCE_CONTROLS, [
+            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, device, threads, cloud_edges, cloud_orient, reference, comparison_mode, kind
+        ]))
+        def save_field(key):
+            def save(value):
+                return persist_preference(store, key, value)
+            return save
+
+        for key, component in preference_components.items():
+            event = component.release if key in ("strength", "dilation", "window", "offset", "k") else component.input
+            event(save_field(key), component, preference_notice, concurrency_id="workspace", trigger_mode="multiple")
+        for control in (engine_name, device):
+            control.change(environment_warning, [engine_name, device], environment_notice, queue=False)
+
+        # Browser reload also reads the latest disk preferences (not the values
+        # captured when the Gradio server first built its components).
+        pref_inputs = [state, page, recalled_scope, x, y, zoom]
+        pref_outputs = [*preference_components.values(), batch_threshold, batch_mode,
+                        mode, threshold, cloud_consent, original, result, mask,
+                        current_mask, wipe, comparison_notice, preference_notice]
+
+        def load_preferences(*args):
+            return (*preference_ui_values(store.load(), *args), "已读取本地参数；云端上传授权未保存。")
+
+        def reset_all_preferences(*args):
+            try:
+                values = store.reset()
+                message = "已恢复默认参数；历史结果和当前页策略保留。"
+            except (OSError, ValueError):
+                values = DEFAULTS
+                message = "已恢复界面默认参数，但本地文件写入失败；请检查存储权限。"
+            return (*preference_ui_values(values, *args), message)
+
+        demo.load(load_preferences, pref_inputs, pref_outputs, concurrency_id="workspace")
+        reset_preferences.click(reset_all_preferences, pref_inputs, pref_outputs, concurrency_id="workspace")
     return demo.queue()
 
 

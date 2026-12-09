@@ -42,9 +42,9 @@ def test_slider_never_stretches_different_grids():
     assert app.comparison_pair(None, right) == (None, "")
 
 
-def test_workspace_has_native_comparison_and_sidebar():
+def test_workspace_has_native_comparison_and_sidebar(tmp_path):
     import gradio as gr
-    demo = app.build_app()
+    demo = app.build_app(preferences_path=tmp_path / "prefs.json")
     assert any(isinstance(block, gr.Sidebar) for block in demo.blocks.values())
     assert any(isinstance(block, gr.ImageSlider) for block in demo.blocks.values())
 
@@ -125,3 +125,143 @@ def test_batch_commit_is_single_workspace_render(monkeypatch):
     assert len(calls) == 1
     assert result[0] is state
     assert result[-1] == app.scope_key(state, "page-001")
+
+
+def test_preferences_roundtrip_and_only_whitelisted_keys(tmp_path):
+    from lab.preferences import LabPreferences, DEFAULTS
+    import json
+    path = tmp_path / "results" / "lab_preferences.json"
+    store = LabPreferences(path)
+    assert store.load() == DEFAULTS
+    changed = {
+        "engine_name": "strnet2", "max_edge": 1600, "use_color": True,
+        "colors": ["blue"], "color_method": "lab", "strength": 77, "dilation": 2,
+        "methods": "adaptive", "experiment_methods": ["sauvola", "adaptive"],
+        "window": 71, "offset": 17, "k": 0.35, "tile": 768, "preset": "upstream",
+        "stitch": "crop", "device": "gpu", "threads": 6, "cloud_edges": True,
+        "cloud_orient": True, "batch_mode": "masked", "batch_threshold": 0.4,
+        "reference": "ai_raw", "comparison_mode": "wipe", "kind": "score",
+    }
+    store.update({**changed, "api_key": "SECRET_A", "secret_key": "SECRET_B",
+                  "cloud_consent": True, "files": ["/private/photo.png"],
+                  "folder": "/private/results", "policies": {"page-001": [0.2, "masked"]}})
+    expected = {**changed, "experiment_methods": ["adaptive", "sauvola"]}
+    assert LabPreferences(path).load() == expected
+    raw = path.read_text(encoding="utf-8")
+    assert json.loads(raw) == expected
+    assert set(json.loads(raw)) == set(DEFAULTS)
+    assert "SECRET" not in raw and "/private/" not in raw
+    store.update({"strength": 82})
+    assert store.load() == {**expected, "strength": 82}
+
+
+def test_preferences_corrupt_and_invalid_values(tmp_path):
+    from lab.preferences import LabPreferences, DEFAULTS
+    import json
+    path = tmp_path / "prefs.json"
+    store = LabPreferences(path)
+    for broken in ("{broken", "null", "[]"):
+        path.write_text(broken, encoding="utf-8")
+        assert store.load() == DEFAULTS
+    path.write_text(json.dumps({
+        "engine_name": "bad", "tile": True, "window": 52, "strength": -1,
+        "dilation": 3.5, "offset": 31, "k": 0.33, "batch_threshold": float("nan"),
+        "colors": ["red", "unknown"], "experiment_methods": [],
+        "use_color": "true", "cloud_edges": 1, "device": "gpu", "threads": 7,
+        "reference": "../../private", "cloud_consent": True, "files": ["private.png"],
+        "methods": "gray", "batch_mode": "masked",
+    }), encoding="utf-8")
+    assert store.load() == {**DEFAULTS, "device": "gpu", "methods": "gray", "batch_mode": "masked"}
+    assert not list(tmp_path.glob(".lab-preferences-*"))
+
+
+def test_preferences_atomic_failure_leaves_old_file(tmp_path, monkeypatch):
+    from lab import preferences
+    store = preferences.LabPreferences(tmp_path / "prefs.json")
+    store.update({"strength": 75})
+    before = store.path.read_bytes()
+    def fail(*args):
+        raise OSError("simulated replacement failure")
+    monkeypatch.setattr(preferences.os, "replace", fail)
+    assert "失败" in app.persist_preference(store, "strength", 90)
+    assert store.path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [store.path]
+
+
+def test_preferences_reset_preserves_history_and_current_policy(tmp_path, monkeypatch):
+    import gradio as gr
+    from lab.preferences import LabPreferences, DEFAULTS
+    root = tmp_path / "results"
+    store = LabPreferences(root / "lab_preferences.json")
+    store.update({"batch_mode": "masked", "batch_threshold": 0.4, "reference": "ai_raw"})
+    archive = root / "history.zip"
+    archive.write_bytes(b"history")
+    state = {"folder": str(root / "batch"), "pages": ["page-001"],
+             "policies": {"page-001": (0.3, "masked")}}
+    selection = app.page_key(state, "page-001")
+    scope = app.scope_key(state, "page-001")
+    calls = []
+    monkeypatch.setattr(app, "workspace_render", lambda *args: calls.append(args) or (None,) * 6)
+    reset = store.reset()
+    outputs = app.preference_ui_values(reset, state, selection, scope, 50, 50, 1)
+    n = len(app.PREFERENCE_CONTROLS)
+    assert outputs[:n] == tuple(DEFAULTS[k] for k in app.PREFERENCE_CONTROLS)
+    assert outputs[n:n+5] == (0.5, "full", gr.skip(), gr.skip(), False)
+    assert calls[0][0] is state
+    assert state["policies"]["page-001"] == (0.3, "masked")
+    assert archive.read_bytes() == b"history"
+    assert store.load() == DEFAULTS
+    outputs = app.preference_ui_values(reset, state, app.BATCH_SCOPE,
+                                       app.scope_key(state, app.BATCH_SCOPE), 50, 50, 1)
+    assert outputs[n:n+5] == (0.5, "full", "full", 0.5, False)
+
+
+def test_only_batch_policy_is_persisted(tmp_path, monkeypatch):
+    from lab.preferences import LabPreferences
+    store = LabPreferences(tmp_path / "prefs.json")
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001"],
+             "policies": {"page-001": (0.5, "full")}}
+    monkeypatch.setattr(app, "workspace_render", lambda *args: (None,) * 6)
+    args = ("model_input", 50, 50, 1, "mask")
+    selection = app.page_key(state, "page-001")
+    out = app.adjust_with_preferences(store, "threshold", state, selection,
+                                      app.scope_key(state, "page-001"), 0.5, "full", 0.4, *args)
+    assert out[0]["policies"]["page-001"] == (0.4, "full")
+    assert not store.path.exists()
+    app.adjust_with_preferences(store, "mode", state, app.BATCH_SCOPE,
+                                app.scope_key(state, app.BATCH_SCOPE), 0.5, "full", "masked", *args)
+    app.adjust_with_preferences(store, "threshold", state, app.BATCH_SCOPE,
+                                app.scope_key(state, app.BATCH_SCOPE), 0.5, "masked", 0.35, *args)
+    assert store.load()["batch_mode"] == "masked"
+    assert store.load()["batch_threshold"] == 0.35
+    app.adjust_with_preferences(store, "threshold", state, app.BATCH_SCOPE,
+                                app.scope_key(state, "page-001"), 0.35, "masked", 0.8, *args)
+    assert store.load()["batch_threshold"] == 0.35
+
+
+def test_build_loads_preferences_and_never_restores_cloud_consent(tmp_path, monkeypatch):
+    import gradio as gr
+    from lab.preferences import LabPreferences
+    path = tmp_path / "prefs.json"
+    LabPreferences(path).update({"engine_name": "baidu-v2", "device": "gpu",
+                                 "batch_mode": "masked", "batch_threshold": 0.4,
+                                 "comparison_mode": "wipe", "cloud_edges": True,
+                                 "cloud_consent": True})
+    demo = app.build_app(preferences_path=path)
+    components = {getattr(block, "label", None): block for block in demo.blocks.values()
+                  if getattr(block, "label", None)}
+    assert components["处理引擎"].value == "baidu-v2"
+    assert components["AI 输出模式"].value == "masked"
+    assert components["查看方式"].value == "wipe"
+    assert components["确认将所选图片上传百度，了解可能扣费"].value is False
+    sliders = [b for b in demo.blocks.values() if isinstance(b, gr.Slider)]
+    assert len(sliders) == 9
+    assert all("lab-commit-slider" in b.elem_classes for b in sliders)
+    monkeypatch.setattr(app, "gpu_validated", lambda *args: False)
+    assert "不会自动降级" in app.environment_warning("strnet2", "gpu")
+    assert app.environment_warning("baidu-v2", "gpu") == ""
+    class Missing:
+        def __init__(self, **kwargs): pass
+        def python(self): raise RuntimeError("missing")
+    monkeypatch.setattr(app, "StraidrEngine", Missing)
+    assert "模型或运行环境不可用" in app.environment_warning("strnet2", "cpu")

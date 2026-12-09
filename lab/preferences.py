@@ -1,0 +1,123 @@
+"""Local UI preferences only; never store credentials, consent or document paths."""
+import json
+import math
+import os
+import tempfile
+import threading
+from copy import deepcopy
+from pathlib import Path
+
+from .preprocess import METHODS
+
+DEFAULTS = {
+    "engine_name": "straidr", "max_edge": 0, "use_color": False,
+    "colors": ["red", "blue"], "color_method": "combined",
+    "strength": 50, "dilation": 0, "methods": "none",
+    "experiment_methods": ["none"], "window": 51, "offset": 10, "k": 0.2,
+    "tile": 512, "preset": "fast", "stitch": "blend", "device": "auto",
+    "threads": 0, "cloud_edges": False, "cloud_orient": False,
+    "batch_mode": "full", "batch_threshold": 0.5,
+    "reference": "model_input", "comparison_mode": "side", "kind": "mask",
+}
+
+_CHOICES = {
+    "engine_name": ("straidr", "strnet2", "opencv", "baidu-v2"),
+    "max_edge": (0, 2400, 1600, 1200),
+    "color_method": ("combined", "hsv", "rgb", "lab", "local"),
+    "methods": METHODS,
+    "tile": (256, 512, 768, 1024),
+    "preset": ("fast", "upstream"), "stitch": ("blend", "crop"),
+    "device": ("auto", "cpu", "gpu"),
+    "threads": (0, 1, 2, 4, 6, 8, 12, 16, 20),
+    "batch_mode": ("full", "masked"),
+    "reference": ("model_input", "original", "ai_raw"),
+    "comparison_mode": ("side", "wipe"),
+    "kind": ("mask", "changed", "score", "ai_raw", "model_input",
+             "color_mask", "color_result", "ai_mask", "api_input"),
+}
+_RANGES = {
+    "strength": (0, 100, 1), "dilation": (0, 3, 1),
+    "window": (11, 151, 2), "offset": (0, 30, 1),
+    "k": (0, 0.5, 0.05), "batch_threshold": (0.05, 0.95, 0.05),
+}
+_LISTS = {"colors": ("red", "blue"), "experiment_methods": METHODS}
+_LOCK = threading.RLock()
+
+
+def valid_value(key, value):
+    """Return a canonical valid value or the factory default for this field."""
+    default = DEFAULTS[key]
+    if type(default) is bool:
+        return value if type(value) is bool else default
+    if key in _LISTS:
+        allowed = _LISTS[key]
+        if not isinstance(value, list) or any(type(v) is not str or v not in allowed for v in value):
+            return deepcopy(default)
+        # Empty colors cannot run; an empty experiment selection means explicit none.
+        return [v for v in allowed if v in value] or deepcopy(default)
+    if key in _CHOICES:
+        if isinstance(default, int):
+            if type(value) not in (int, float) or value not in _CHOICES[key]:
+                return default
+            return int(value)
+        return value if type(value) is str and value in _CHOICES[key] else default
+    low, high, step = _RANGES[key]
+    if type(value) not in (int, float):
+        return default
+    # Bounds first: avoid float overflow from pathological JSON integers.
+    if not low <= value <= high or not math.isfinite(value):
+        return default
+    n = round((value - low) / step)
+    canonical = low + n * step
+    if not math.isclose(value, canonical, abs_tol=1e-8, rel_tol=0):
+        return default
+    return int(canonical) if isinstance(default, int) else round(canonical, 8)
+
+
+def sanitize(values):
+    if not isinstance(values, dict):
+        values = {}
+    return {key: valid_value(key, values.get(key)) for key in DEFAULTS}
+
+
+class LabPreferences:
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def load(self):
+        with _LOCK:
+            try:
+                return sanitize(json.loads(self.path.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError, RecursionError):
+                return deepcopy(DEFAULTS)
+
+    def _write(self, values):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.path.parent, prefix=".lab-preferences-",
+                                             suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(sanitize(values), stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def update(self, changes):
+        # Read/merge/write under one lock so independent UI events cannot lose fields.
+        with _LOCK:
+            values = self.load()
+            values.update({key: valid_value(key, value) for key, value in changes.items() if key in DEFAULTS})
+            self._write(values)
+            return values
+
+    def reset(self):
+        with _LOCK:
+            values = deepcopy(DEFAULTS)
+            self._write(values)
+            return values
