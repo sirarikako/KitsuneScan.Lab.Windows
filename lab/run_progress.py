@@ -33,6 +33,8 @@ class Run:
     ended: float | None = None
     claimed: bool = False
     ready: bool = False
+    ready_at: float | None = None
+    publishing: bool = False
     cancel: Event = field(default_factory=Event)
     items: tuple = ()
     page: int = 0
@@ -62,6 +64,12 @@ class RunProgress:
         if r.status in ACTIVE and not r.claimed and self.clock() - r.started > 60:
             r.status = "已取消" if r.cancel.is_set() else "处理失败"
             r.stage = "等待执行超时"
+            r.ended = self.clock()
+        # The browser may disappear after inference but before its chained publish.
+        # Never expire a publish that has actually started on the workspace queue.
+        elif r.status in ACTIVE and r.ready and not r.publishing and self.clock() - r.ready_at > 120:
+            r.status = "处理失败"
+            r.stage = "结果发布超时，已保存的 ZIP 保留"
             r.ended = self.clock()
 
     def reserve(self):
@@ -152,6 +160,7 @@ class RunProgress:
             r.failed = sum(row["status"] == "error" for row in rows)
             r.stopped = sum(row["status"] in ("cancelled", "skipped") for row in rows)
             r.ready = True
+            r.ready_at = self.clock()
             r.stage = "ZIP 已生成，发布结果"
             r.remaining = None
             if not r.cancel.is_set():
@@ -159,7 +168,16 @@ class RunProgress:
 
     def can_commit(self, token):
         with self.lock:
-            return self._active(token) and self.run.ready
+            self._expire_waiting()
+            return self._active(token) and self.run.ready and not self.run.publishing
+
+    def begin_publish(self, token):
+        with self.lock:
+            self._expire_waiting()
+            if not self._active(token) or not self.run.ready or self.run.publishing:
+                return False
+            self.run.publishing = True
+            return True
 
     def finish(self, token, failed=False):
         with self.lock:
