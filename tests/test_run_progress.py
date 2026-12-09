@@ -178,69 +178,121 @@ def test_accepted_processing_cancel_survives_archive_and_publication():
 @pytest.mark.parametrize("failed_component", ["file", "image"])
 def test_gradio_publication_postprocessing_failure_releases_run(tmp_path, monkeypatch, failed_component):
     import asyncio
+    import copy
+    import json
     import zipfile
     import gradio as gr
     from gradio import processing_utils
     from gradio.state_holder import SessionState
     from PIL import Image
-    from app import WorkspaceBlocks
+    from app import build_app, page_key, scope_key, workspace_select_ui, render_scoped
 
-    archive = tmp_path / "saved.zip"
-    with zipfile.ZipFile(archive, "w") as z:
-        z.writestr("summary.json", "[]")
-    original = archive.read_bytes()
-    runs = RunProgress()
-    seen = []
-    with WorkspaceBlocks(runs, analytics_enabled=False) as demo:
-        token_input = gr.Textbox(visible=False)
-        button = gr.Button("publish")
-        output = gr.File()
-        preview = gr.Image()
-
-        def publish(token):
-            seen.append(token)
-            assert runs.snapshot()["active"]
-            assert runs.snapshot()["fraction"] < 1
-            return str(archive), Image.new("RGB", (8, 8), "white")
-
-        demo.publish_callback = publish
-        button.click(publish, token_input, [output, preview], concurrency_id="workspace")
-    idx = next(i for i, fn in demo.fns.items() if fn.fn is publish)
-    session = SessionState(demo)
-    real_move = processing_utils.async_move_files_to_cache
+    runs_demo = build_app(preferences_path=tmp_path / "preferences.json")
+    runs = runs_demo.runs
+    session = SessionState(runs_demo)
+    publish = next(fn for fn in runs_demo.fns.values() if fn.fn is runs_demo.publish_callback)
+    select = next(fn for fn in runs_demo.fns.values() if fn.fn is workspace_select_ui)
+    render = next(fn for fn in runs_demo.fns.values() if fn.fn is render_scoped)
+    published, page_dropdown, archive_output = publish.outputs[:3]
+    recalled_scope = publish.outputs[-1]
     target_type = gr.File if failed_component == "file" else gr.Image
+    real_move = processing_utils.async_move_files_to_cache
+    view = ["original", 50, 50, 1, "mask"]
 
-    async def fail_cache(value, block, *args, **kwargs):
-        if isinstance(block, target_type):
-            assert runs.snapshot()["fraction"] < 1
-            assert not runs.request_cancel()
-            raise OSError("simulated publication cache failure")
-        return await real_move(value, block, *args, **kwargs)
+    def batch(name, color):
+        folder = tmp_path / name
+        folder.mkdir()
+        pages = ["page_001", "page_002"]
+        for index, page in enumerate(pages):
+            path = folder / page
+            path.mkdir()
+            for filename in ["original.png", "result.png", "mask.png"]:
+                Image.new("RGB", (16, 16), color if index == 0 else "blue").save(path / filename)
+            (path / "metadata.json").write_text(json.dumps({"engine": "opencv"}), encoding="utf-8")
+        archive = tmp_path / (name + ".zip")
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("summary.json", "[]")
+        return {"folder": str(folder), "pages": pages, "policies": {}}, archive
 
-    def ready():
+    def ready(batch_state, archive):
         token = runs.reserve()
         runs.claim(token)
         runs.report(token, 1, 1, "archive")
         runs.mark_ready(token, [{"status": "ok"}])
+        for block, value in zip(publish.inputs[1:5], [batch_state, str(archive), [], "done"]):
+            session[block._id] = value
         return token
 
-    old = ready()
+    def publish_batch(token):
+        return asyncio.run(runs_demo.process_api(publish, [token, None, None, None, None, None, None, *view], state=session))
+
+    a, archive_a = batch("A", "red")
+    first = ready(a, archive_a)
+    response_a = publish_batch(first)
+    assert runs.snapshot()["fraction"] == 1
+    assert session[published._id] == a
+    first_key = page_key(a, a["pages"][0])
+    assert response_a["data"][-1] == scope_key(a, a["pages"][0])
+    assert session.config_values[page_dropdown._id]["props"]["value"] == first_key
+
+    b, archive_b = batch("B", "green")
+    original = archive_b.read_bytes()
+    failed = ready(b, archive_b)
+    output_ids = [block._id for block in publish.outputs]
+    before = {key: copy.deepcopy(session.config_values[key]) for key in output_ids}
+    old_ttl = session._state_ttl[published._id]
+    old_dropdown = session[page_dropdown._id]
+    injected = []
+
+    async def fail_cache(value, block, *args, **kwargs):
+        if isinstance(block, target_type) and kwargs.get("postprocess"):
+            # The real publication handler has already written earlier outputs.
+            assert session[published._id] == b
+            assert runs.snapshot()["fraction"] < 1
+            assert not runs.request_cancel()
+            injected.append(block._id)
+            raise OSError("simulated publication cache failure")
+        return await real_move(value, block, *args, **kwargs)
+
     with monkeypatch.context() as patch:
         patch.setattr(processing_utils, "async_move_files_to_cache", fail_cache)
         with pytest.raises(OSError, match="simulated publication cache failure"):
-            asyncio.run(demo.process_api(idx, [old], state=session))
-    s = runs.snapshot()
-    assert s["status"] == "处理失败" and not s["active"] and s["fraction"] < 1
-    assert archive.read_bytes() == original
-    fresh = ready()
+            publish_batch(failed)
+    assert injected
+    snapshot = runs.snapshot()
+    assert snapshot["status"] == "处理失败" and not snapshot["active"] and snapshot["fraction"] < 1
+    assert archive_b.read_bytes() == original
+    assert session[published._id] == a
+    assert session._state_ttl[published._id] == old_ttl
+    assert session[page_dropdown._id] is old_dropdown
+    assert {key: session.config_values[key] for key in output_ids} == before
+    assert session.config_values[recalled_scope._id]["props"]["value"] == scope_key(a, a["pages"][0])
+    assert session.config_values[archive_output._id] == before[archive_output._id]
+
+    # Use the actual queued event handlers and old browser page/scope, not
+    # just a state dictionary assertion. Gradio must accept the old dropdown.
+    selected = page_key(a, a["pages"][1])
+    selected_result = asyncio.run(runs_demo.process_api(select, [None, selected, None, None, *view], state=session))
+    recalled = selected_result["data"][-1]
+    assert recalled == scope_key(a, a["pages"][1])
+    zoom_result = asyncio.run(runs_demo.process_api(render, [None, selected, recalled, "original", 50, 50, 2, "mask"], state=session))
+    from pathlib import Path
+    with Image.open(Path(zoom_result["data"][0]["path"])) as image:
+        assert image.size == (8, 8)
+        assert image.getpixel((0, 0)) == (0, 0, 255)
+
+    c, archive_c = batch("C", "yellow")
+    fresh = ready(c, archive_c)
     with pytest.raises(gr.Error):
-        asyncio.run(demo.process_api(idx, [old], state=session))
-    assert runs.snapshot()["active"]
-    assert seen == [old]
-    asyncio.run(demo.process_api(idx, [fresh], state=session))
-    assert seen == [old, fresh]
+        publish_batch(failed)
+    assert runs.snapshot()["active"] and session[published._id] == a
+    response_c = publish_batch(fresh)
+    assert session[published._id] == c
+    assert response_c["data"][-1] == scope_key(c, c["pages"][0])
+    assert session.config_values[page_dropdown._id]["props"]["value"] == page_key(c, c["pages"][0])
     assert runs.snapshot()["status"] == "处理完成"
     assert runs.snapshot()["fraction"] == 1
     with pytest.raises(gr.Error):
-        asyncio.run(demo.process_api(idx, [fresh], state=session))
+        publish_batch(fresh)
+    assert session[published._id] == c
     assert runs.snapshot()["status"] == "处理完成"
