@@ -4,6 +4,7 @@ import math
 import time
 import threading
 from dataclasses import replace
+from copy import deepcopy
 from PIL import Image
 from pathlib import Path
 
@@ -555,18 +556,52 @@ class WorkspaceBlocks(gr.Blocks):
         self.publish_callback = None
         super().__init__(**kwargs)
 
-    async def process_api(self, block_fn, inputs, *args, **kwargs):
+    @staticmethod
+    def _publication_snapshot(state, outputs):
+        """Gradio 5.49.1 mutates these four per-session maps during postprocessing.
+
+        Snapshot only publication outputs, not pending data or unrelated controls.
+        Component objects are replaced (not mutated) by property updates; keep
+        their references. Config values are updated in place, so copy them.
+        """
+        ids = {block._id for block in outputs}
+        return [
+            (mapping, {key: clone(mapping[key]) for key in ids if key in mapping}, ids)
+            for mapping, clone in (
+                (state.state_data, deepcopy),
+                (state._state_ttl, deepcopy),
+                (state.blocks_config.blocks, lambda value: value),
+                (state.config_values, deepcopy),
+            )
+        ]
+
+    @staticmethod
+    def _restore_publication(snapshot):
+        for mapping, previous, ids in snapshot:
+            for key in ids:
+                if key in previous:
+                    mapping[key] = previous[key]
+                else:
+                    mapping.pop(key, None)
+
+    async def process_api(self, block_fn, inputs, state=None, *args, **kwargs):
         fn = self.fns[block_fn] if isinstance(block_fn, int) else block_fn
         if self.publish_callback is None or fn.fn is not self.publish_callback:
-            return await super().process_api(block_fn, inputs, *args, **kwargs)
+            return await super().process_api(block_fn, inputs, state, *args, **kwargs)
         token = inputs[0] if inputs else None
         if not self.runs.begin_publish(token):
             # Reject before touching session state or claiming another run.
             raise gr.Error("结果发布任务已失效或已执行")
+        snapshot = []
         try:
-            response = await super().process_api(block_fn, inputs, *args, **kwargs)
+            if state is not None:
+                snapshot = self._publication_snapshot(state, fn.outputs)
+            response = await super().process_api(block_fn, inputs, state, *args, **kwargs)
         except BaseException:
-            self.runs.finish(token, failed=True)
+            try:
+                self._restore_publication(snapshot)
+            finally:
+                self.runs.finish(token, failed=True)
             raise
         self.runs.finish(token)
         return response
@@ -762,7 +797,7 @@ def build_app(preferences_path=None):
         for control in (window, offset, k, strength, dilation):
             control.release(preview_stages, inputs, outputs, queue=False)
         comparison_mode.change(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
-                              comparison_mode, [side_views, wipe], queue=False)
+                              comparison_mode, [side_views, wipe], concurrency_id="workspace", show_progress="hidden")
         workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind]
         workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip, recalled_scope]
         # Heavy inference produces pending data; only the serial workspace queue publishes a new batch.
