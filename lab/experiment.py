@@ -121,20 +121,28 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
     return folder, rows, archive
 
 
+MASK_IMAGES = {"mask", "changed", "score", "color_mask", "ai_mask"}
+DIAGNOSTIC_IMAGES = MASK_IMAGES | {"ai_raw", "model_input", "color_result", "api_input"}
+
+
+def preview_image(page: Path, name: str, x: float, y: float, zoom: float):
+    """Read just one permitted artifact; missing optional diagnostics stay absent."""
+    if name not in DIAGNOSTIC_IMAGES | {"original", "result"}:
+        raise ValueError("Unknown image")
+    path = page / f"{name}.png"
+    if not path.exists() and name in DIAGNOSTIC_IMAGES:
+        return None
+    with Image.open(path) as source:
+        width, height = source.size
+        cw, ch = max(1, round(width / zoom)), max(1, round(height / zoom))
+        left = max(0, min(width - cw, round(x / 100 * width - cw / 2)))
+        top = max(0, min(height - ch, round(y / 100 * height - ch / 2)))
+        cropped = source.crop((left, top, left + cw, top + ch))
+        cropped.thumbnail((1600, 1600), Image.Resampling.NEAREST if name in MASK_IMAGES else Image.Resampling.LANCZOS)
+        return cropped.copy()
+
+
 def preview(page: Path, x: float, y: float, zoom: float, mask_kind: str):
-    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input", "color_mask", "color_result", "ai_mask", "api_input"}:
+    if mask_kind not in DIAGNOSTIC_IMAGES:
         raise ValueError("Unknown mask")
-    images = []
-    for name in ("original", "result", mask_kind):
-        if not (page / f"{name}.png").exists() and name == mask_kind:
-            images.append(None)
-            continue
-        with Image.open(page / f"{name}.png") as source:
-            width, height = source.size
-            cw, ch = max(1, round(width / zoom)), max(1, round(height / zoom))
-            left = max(0, min(width - cw, round(x / 100 * width - cw / 2)))
-            top = max(0, min(height - ch, round(y / 100 * height - ch / 2)))
-            cropped = source.crop((left, top, left + cw, top + ch))
-            cropped.thumbnail((1600, 1600), Image.Resampling.NEAREST if name in {"mask", "changed", "score", "color_mask", "ai_mask"} else Image.Resampling.LANCZOS)
-            images.append(cropped.copy())
-    return tuple(images)
+    return tuple(preview_image(page, name, x, y, zoom) for name in ("original", "result", mask_kind))

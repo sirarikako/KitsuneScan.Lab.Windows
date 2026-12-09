@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import threading
 from dataclasses import replace
@@ -13,7 +14,7 @@ from lab.engines import ColorEngine
 from lab.baidu import BaiduEngine
 from lab.ai_engine import StraidrEngine, stop_active_workers, gpu_validated
 from lab.lifecycle import cleanup_instances
-from lab.experiment import preview, run_batch, load_image
+from lab.experiment import preview, preview_image, run_batch, load_image
 from lab.preprocess import preprocess, resize_for_processing, METHODS
 from lab.recompose import preview_cached, export_cached
 
@@ -226,7 +227,6 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
         r["page"]: (float(r["parameters"]["threshold"]), r["parameters"]["mode"])
         for r in rows if r["status"] == "ok" and r.get("parameters", {}).get("mask_semantics") == "handwriting_mean_direct_v2"
     }}
-    selected = pages[0] if pages else None
     table = [[r["page"], r["source_name"], r["status"], (r.get("performance") or {}).get("device", r.get("engine", "")),
               (r.get("parameters") or {}).get("preprocessing", ""),
               "开启" if (r.get("parameters") or {}).get("color_preerase") else "—", r.get("seconds"), (r.get("performance") or {}).get("model_load_seconds"), (r.get("performance") or {}).get("inference_seconds"),
@@ -234,7 +234,7 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
               (r.get("performance") or {}).get("log_id"),
               (f"{r.get('output_width')}×{r.get('output_height')}" if r.get("output_width") else ""), r.get("error", "")] for r in rows]
     status = f"{'已取消' if any(r['status'] in ('cancelled', 'skipped') for r in rows) else '处理结束'} · 成功 {len(pages)}/{len(rows)} 页"
-    return state, gr.update(choices=[("下次批量执行", BATCH_SCOPE)] + [(p, p) for p in pages], value=selected or BATCH_SCOPE), str(archive), table, *show_page(state, selected, x, y, zoom, kind), status
+    return state, str(archive), table, status
 
 
 def process_experiment(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress()):
@@ -244,7 +244,8 @@ def process_experiment(files, engine_name, use_color, colors, strength, dilation
 
 
 def preview_experiment(*args):
-    return preview_stages(*args)[2]
+    _, _, gallery, status = preview_stages(*args)
+    return gallery, status
 
 
 def workspace_policy(state, selected):
@@ -261,31 +262,37 @@ def comparison_pair(left, right):
 
 
 def workspace_render(state, selected, reference, x, y, zoom, kind):
-    original, result, diagnostic = show_page(state, selected, x, y, zoom, kind)
+    if not state or selected not in state["pages"]:
+        return None, None, None, None, None, ""
+    path = selected_page(state, selected)
+    # Reuse a displayed artifact if the same image is selected as both reference and diagnostic.
+    decoded = {}
+
+    def read(name):
+        if name not in decoded:
+            decoded[name] = preview_image(path, name, x, y, zoom)
+        return decoded[name]
+
     policy = workspace_policy(state, selected)
     current_mask = None
     notice = ""
     if policy is not None:
-        path = selected_page(state, selected)
-        if reference != "original":
-            _, _, chosen = preview(path, x, y, zoom, reference)
-            if chosen is not None:
-                original = chosen
-            else:
-                notice = "所选基准未生成，当前显示处理前原图。"
+        original = read(reference)
+        if original is None:
+            original = read("original")
+            notice = "所选基准未生成，当前显示处理前原图。"
         result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom)
-    elif original is not None and reference != "original":
-        notice = "当前引擎没有本地 AI 模型输入，显示处理前原图。"
+    else:
+        original, result = read("original"), read("result")
+        if reference != "original":
+            notice = "当前引擎没有本地 AI 模型输入，显示处理前原图。"
+    diagnostic = read(kind)
     pair, mismatch = comparison_pair(original, result)
-    # Cloud output may have changed geometry even when the preview crop has equal size.
-    if original is not None and policy is None:
-        path = selected_page(state, selected)
-        import json
+    if policy is None:
         meta = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
         if meta.get("engine") == "baidu-v2":
             pair, mismatch = None, "云端结果可能改变文档几何，仅支持并排比较。"
     return original, result, diagnostic, current_mask, pair, " ".join(filter(None, (notice, mismatch)))
-
 
 def workspace_select(state, selected, batch_threshold, batch_mode, reference, x, y, zoom, kind):
     policy = workspace_policy(state, selected)
@@ -320,10 +327,129 @@ def workspace_save(state, selected):
     return save_variant(state, selected, policy[0], policy[1])
 
 
+def page_key(state, page):
+    if page == BATCH_SCOPE:
+        return BATCH_SCOPE
+    return f"{Path(state['folder']).name}/{page}"
+
+
+def decode_page(state, selection):
+    if selection == BATCH_SCOPE:
+        return BATCH_SCOPE
+    if state:
+        for page in state["pages"]:
+            if selection == page_key(state, page):
+                return page
+    return None
+
+
+def scope_key(state, selected):
+    return json.dumps([(state or {}).get("folder"), selected], ensure_ascii=False)
+
+
+def scope_matches(state, selection, recalled):
+    selected = decode_page(state, selection)
+    return selected is not None and recalled == scope_key(state, selected)
+
+
+def skipped(count):
+    return tuple(gr.skip() for _ in range(count))
+
+
+def workspace_select_ui(state, selection, batch_threshold, batch_mode, reference, x, y, zoom, kind):
+    selected = decode_page(state, selection)
+    if selected is None:
+        return skipped(12)
+    return (*workspace_select(state, selected, batch_threshold, batch_mode, reference, x, y, zoom, kind),
+            scope_key(state, selected))
+
+
+def commit_batch(pending, archive, table, status, batch_threshold, batch_mode, reference, x, y, zoom, kind):
+    pages = pending["pages"]
+    selected = pages[0] if pages else BATCH_SCOPE
+    key = page_key(pending, selected)
+    choices = [("下次批量执行", BATCH_SCOPE)] + [(p, page_key(pending, p)) for p in pages]
+    return (pending, gr.update(choices=choices, value=key), archive, table, status,
+            *workspace_select_ui(pending, key, batch_threshold, batch_mode, reference, x, y, zoom, kind))
+
+
+def adjust_field(state, selection, recalled, batch_threshold, batch_mode, value, field, reference, x, y, zoom, kind):
+    if not scope_matches(state, selection, recalled):
+        return skipped(11)
+    selected = decode_page(state, selection)
+    current = (batch_threshold, batch_mode) if selected == BATCH_SCOPE else workspace_policy(state, selected)
+    if current is None:
+        return skipped(11)
+    threshold, mode = current
+    if field == "mode":
+        if value not in ("masked", "full"):
+            return skipped(11)
+        mode = value
+    elif field == "threshold":
+        if value is None or not 0.05 <= float(value) <= 0.95:
+            return skipped(11)
+        threshold = float(value)
+    if (threshold, mode) == current:
+        return skipped(11)
+    return workspace_adjust(state, selected, batch_threshold, batch_mode, mode, threshold, reference, x, y, zoom, kind)
+
+
+def adjust_mode(state, selection, recalled, batch_threshold, batch_mode, value, reference, x, y, zoom, kind):
+    return adjust_field(state, selection, recalled, batch_threshold, batch_mode, value, "mode", reference, x, y, zoom, kind)
+
+
+def adjust_threshold(state, selection, recalled, batch_threshold, batch_mode, value, reference, x, y, zoom, kind):
+    return adjust_field(state, selection, recalled, batch_threshold, batch_mode, value, "threshold", reference, x, y, zoom, kind)
+
+
+def render_scoped(state, selection, recalled, reference, x, y, zoom, kind):
+    if not scope_matches(state, selection, recalled):
+        return skipped(6)
+    return workspace_render(state, decode_page(state, selection), reference, x, y, zoom, kind)
+
+
+def save_scoped(state, selection, recalled):
+    if not scope_matches(state, selection, recalled):
+        raise gr.Error("结果页已切换，请等待参数回显后重试")
+    return workspace_save(state, decode_page(state, selection))
+
+
+# Gradio 5.49.1 releases range controls on pointerup and number inputs on blur.
+# Enter explicitly blurs a numeric input; range keyboard changes dispatch the same
+# release event on keyup. No .change() server calls during a pointer drag.
+SLIDER_KEYBOARD_JS = """
+() => {
+  if (window.__kitsuneSliderKeyboardInstalled) return;
+  window.__kitsuneSliderKeyboardInstalled = true;
+  document.addEventListener('keydown', (e) => {
+    const el = e.target;
+    if (e.key === 'Enter' && el instanceof HTMLInputElement &&
+        el.type === 'number' && el.closest('.lab-commit-slider')) {
+      e.preventDefault();
+      el.blur();
+    }
+  });
+  document.addEventListener('keyup', (e) => {
+    const el = e.target;
+    if (el instanceof HTMLInputElement && el.type === 'range' &&
+        el.closest('.lab-commit-slider') &&
+        ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(e.key)) {
+      el.dispatchEvent(new PointerEvent('pointerup', {bubbles:true}));
+    }
+  });
+}
+"""
+
+
 def build_app():
-    with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab") as demo:
+    with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab", js=SLIDER_KEYBOARD_JS) as demo:
         gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
+        pending = gr.State()
+        pending_archive = gr.State()
+        pending_table = gr.State()
+        pending_status = gr.State()
+        recalled_scope = gr.Textbox(value=scope_key(None, BATCH_SCOPE), visible=False)
         batch_threshold = gr.State(0.5)
         batch_mode = gr.State("full")
         with gr.Sidebar(open=True, width=380):
@@ -343,7 +469,7 @@ def build_app():
                     cloud_orient = gr.Checkbox(value=False, label="百度方向转正")
                 cloud_consent = gr.Checkbox(value=False, label="确认将所选图片上传百度，了解可能扣费")
                 gr.Markdown("图片超过接口限制时自动压缩或缩小，保留实际上传图和原生返回尺寸。百度不返回手写 Mask。取消不会撤销已发送的请求或费用。")
-            with gr.Accordion("03 图像预处理", open=True):
+            with gr.Accordion("03 图像预处理", open=True) as preprocess_group:
                 with gr.Column() as pipeline_settings:
                     use_color = gr.Checkbox(value=False, label="AI 前先使用 OpenCV 擦除红蓝笔（可选）")
                     gr.Markdown("开启：彩笔擦除 → 文档预处理 → AI。关闭：文档预处理 → AI。")
@@ -379,9 +505,9 @@ def build_app():
             with gr.Tab("结果比较"):
                 with gr.Row():
                     page = gr.Dropdown(choices=[("下次批量执行", BATCH_SCOPE)], value=BATCH_SCOPE, label="合成作用对象", interactive=True)
-                    zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率")
-                    x = gr.Slider(0, 100, value=50, label="中心 X (%)")
-                    y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
+                    zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率", elem_classes=["lab-commit-slider"])
+                    x = gr.Slider(0, 100, value=50, label="中心 X (%)", elem_classes=["lab-commit-slider"])
+                    y = gr.Slider(0, 100, value=50, label="中心 Y (%)", elem_classes=["lab-commit-slider"])
                 reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value="model_input", label="比较基准")
                 comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value="side", label="查看方式")
                 with gr.Row() as side_views:
@@ -392,7 +518,7 @@ def build_app():
                 with gr.Group():
                     scope_label = gr.Markdown("合成参数将用于下次批量执行。")
                     mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
-                    threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）")
+                    threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）", elem_classes=["lab-commit-slider"])
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
@@ -416,17 +542,19 @@ def build_app():
                         experiment_preview = gr.Button("预览各方案（无需 AI）")
                         experiment_execute = gr.Button("开始多方案对比", variant="primary")
                     experiment_gallery = gr.Gallery(label="首张图片各实验方案模型输入", columns=3, object_fit="contain", format="png")
+                    experiment_status = gr.Textbox(label="实验预览状态", interactive=False)
                 table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "预处理", "彩笔预擦除", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "云端请求(s)", "百度 log_id", "输出尺寸", "错误"], interactive=False)
             with gr.Tab("运行诊断"):
                 gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
         process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent]
-        process_outputs = [state, page, archive, table, original, result, mask, status]
-        execution = execute.click(process, process_inputs, process_outputs, concurrency_limit=1, show_progress="full", concurrency_id="workspace")
+        process_outputs = [pending, pending_archive, pending_table, pending_status]
+        execution = execute.click(process, process_inputs, process_outputs, concurrency_limit=1, show_progress="full", concurrency_id="process")
         experiment_inputs = [experiment_methods if control is methods else control for control in process_inputs]
         experiment_execution = experiment_execute.click(process_experiment, experiment_inputs, process_outputs,
-                                                        concurrency_limit=1, show_progress="full", concurrency_id="workspace")
+                                                        concurrency_limit=1, show_progress="full", concurrency_id="process")
         engine_name.change(cloud_visibility, engine_name, cloud_settings, queue=False)
+        engine_name.change(lambda name: gr.update(visible=name != "baidu-v2"), engine_name, preprocess_group, queue=False)
         engine_name.change(lambda: False, None, cloud_consent, queue=False)
         settings_inputs = [engine_name, use_color, device, methods, experiment_methods]
         settings_outputs = [ai_settings, pipeline_settings, color_settings, preprocess_settings, threads, window, offset, k]
@@ -439,7 +567,7 @@ def build_app():
         inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k]
         outputs = [color_mask, color_preview, input_preview, color_status]
         preview_btn.click(preview_stages, inputs, outputs, queue=False)
-        experiment_preview.click(preview_experiment, [experiment_methods if control is methods else control for control in inputs], experiment_gallery, queue=False)
+        experiment_preview.click(preview_experiment, [experiment_methods if control is methods else control for control in inputs], [experiment_gallery, experiment_status], queue=False)
         for control in (files, max_edge, engine_name, use_color, colors, color_method, methods):
             control.change(preview_stages, inputs, outputs, queue=False)
         for control in (window, offset, k, strength, dilation):
@@ -447,21 +575,25 @@ def build_app():
         comparison_mode.input(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
                               comparison_mode, [side_views, wipe], queue=False)
         workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind]
-        workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
-        execution.success(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace")
-        experiment_execution.success(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace")
-        page.input(workspace_select, workspace_inputs, workspace_outputs, concurrency_id="workspace", trigger_mode="multiple")
-        # Use user-only mode events to avoid applying a previous page's policy on programmatic recall.
-        policy_inputs = [state, page, batch_threshold, batch_mode, mode, threshold, reference, x, y, zoom, kind]
+        workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip, recalled_scope]
+        # Heavy inference produces pending data; only the serial workspace queue publishes a new batch.
+        commit_inputs = [pending, pending_archive, pending_table, pending_status, batch_threshold, batch_mode, reference, x, y, zoom, kind]
+        commit_outputs = [state, page, archive, table, status, *workspace_outputs]
+        execution.success(commit_batch, commit_inputs, commit_outputs, concurrency_id="workspace")
+        experiment_execution.success(commit_batch, commit_inputs, commit_outputs, concurrency_id="workspace")
+        page.input(workspace_select_ui, workspace_inputs, workspace_outputs, concurrency_id="workspace", trigger_mode="multiple")
+        # The hidden textbox travels with the browser event, unlike server-side gr.State.
+        policy_prefix = [state, page, recalled_scope, batch_threshold, batch_mode]
+        view_inputs = [reference, x, y, zoom, kind]
         policy_outputs = [state, batch_threshold, batch_mode, scope_label, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
-        mode.input(workspace_adjust, policy_inputs, policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
-        threshold.release(workspace_adjust, policy_inputs, policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
-        variant_save.click(workspace_save, [state, page], variant_zip, concurrency_id="workspace")
+        mode.input(adjust_mode, [*policy_prefix, mode, *view_inputs], policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
+        threshold.release(adjust_threshold, [*policy_prefix, threshold, *view_inputs], policy_outputs, concurrency_id="workspace", trigger_mode="multiple")
+        variant_save.click(save_scoped, [state, page, recalled_scope], variant_zip, concurrency_id="workspace")
         cancel_button.click(cancel_current, outputs=status, queue=False, show_progress="hidden")
         for control in (reference, kind):
-            control.input(workspace_render, [state, page, reference, x, y, zoom, kind], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
+            control.input(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
         for control in (x, y, zoom):
-            control.release(workspace_render, [state, page, reference, x, y, zoom, kind], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
+            control.release(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace", trigger_mode="always_last")
     return demo.queue()
 
 
