@@ -65,7 +65,8 @@ def test_experiment_cannot_dispatch_cloud_or_opencv(monkeypatch):
     called = []
     monkeypatch.setattr(app, "process", lambda *args, **kwargs: called.append(args))
     # Signature mirrors process; no network or model is launched.
-    args = [None] * 27
+    import inspect
+    args = [None] * (len(inspect.signature(app.process_experiment).parameters) - 1)
     args[1] = "baidu-v2"
     with pytest.raises(gr.Error):
         app.process_experiment(*args)
