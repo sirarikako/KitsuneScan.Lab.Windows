@@ -35,6 +35,7 @@ class Run:
     ready: bool = False
     ready_at: float | None = None
     publishing: bool = False
+    archiving: bool = False
     cancel: Event = field(default_factory=Event)
     items: tuple = ()
     page: int = 0
@@ -98,11 +99,16 @@ class RunProgress:
                 self.run.items = tuple(items)
                 self.run.pages = len(items)
 
+    @staticmethod
+    def _can_cancel(r):
+        return (r.status in ACTIVE and not r.archiving and not r.ready
+                and not r.publishing and not r.cancel.is_set())
+
     def request_cancel(self):
         with self.lock:
             self._expire_waiting()
             r = self.run
-            if r.status not in ACTIVE:
+            if not self._can_cancel(r):
                 return False
             r.cancel.set()
             r.status = "正在取消"
@@ -139,6 +145,7 @@ class RunProgress:
                 else:
                     r.failed += 1
             elif stage in ("archive", "complete"):
+                r.archiving = True
                 if not r.cancel.is_set():
                     fraction = 0.99
             elif stage != "cancelled":
@@ -159,6 +166,7 @@ class RunProgress:
             r.success = sum(row["status"] == "ok" for row in rows)
             r.failed = sum(row["status"] == "error" for row in rows)
             r.stopped = sum(row["status"] in ("cancelled", "skipped") for row in rows)
+            r.archiving = True
             r.ready = True
             r.ready_at = self.clock()
             r.stage = "ZIP 已生成，发布结果"
@@ -184,6 +192,8 @@ class RunProgress:
             if not self._active(token):
                 return
             r = self.run
+            if not failed and not r.publishing:
+                return
             if failed:
                 r.status = "处理失败"
             elif r.stopped:
@@ -193,7 +203,7 @@ class RunProgress:
             else:
                 r.status = "处理完成"
                 r.fraction = 1
-            r.stage = "—"
+            r.stage = "结果发布失败，已保存的 ZIP 保留" if failed and r.ready else "—"
             r.remaining = None
             r.ended = self.clock()
 
@@ -204,7 +214,7 @@ class RunProgress:
             elapsed = 0 if not r.token else (r.ended if r.ended is not None else self.clock()) - r.started
             active = r.status in ACTIVE
             item = r.items[r.page - 1] if 0 < r.page <= len(r.items) else "—"
-            return dict(status=r.status, stage=r.stage, active=active, item=item,
+            return dict(status=r.status, stage=r.stage, active=active, cancelable=self._can_cancel(r), item=item,
                         page=r.page, pages=r.pages, done=r.done, total=r.total,
                         elapsed=elapsed, remaining=r.remaining, fraction=r.fraction,
                         success=r.success, failed=r.failed, stopped=r.stopped)
