@@ -95,3 +95,37 @@ def test_reset_view_is_scoped(monkeypatch):
     assert called[0][3:6] == (50, 50, 1)
     app.reset_view(state, selected, "stale", "original", "mask")
     assert len(called) == 1
+
+
+def test_duplicate_claim_and_publish_do_not_change_live_run():
+    runs = RunProgress()
+    token = runs.reserve()
+    runs.claim(token)
+    with pytest.raises(ValueError):
+        runs.claim(token)
+    assert runs.snapshot()["status"] == "正在处理"
+    runs.mark_ready(token, [{"status": "ok"}])
+    assert runs.begin_publish(token)
+    assert not runs.begin_publish(token)
+    assert runs.snapshot()["active"]
+    runs.finish(token)
+    assert runs.snapshot()["status"] == "处理完成"
+
+
+def test_abandoned_publish_expires_but_started_publish_does_not():
+    now = [0]
+    runs = RunProgress(lambda: now[0])
+    token = runs.reserve()
+    runs.claim(token)
+    runs.mark_ready(token, [{"status": "ok"}])
+    now[0] = 121
+    assert not runs.can_commit(token)
+    assert runs.snapshot()["status"] == "处理失败"
+    fresh = runs.reserve()
+    runs.claim(fresh)
+    runs.mark_ready(fresh, [{"status": "ok"}])
+    assert runs.begin_publish(fresh)
+    now[0] = 500
+    assert runs.snapshot()["active"]
+    runs.finish(fresh)
+    assert runs.snapshot()["status"] == "处理完成"
