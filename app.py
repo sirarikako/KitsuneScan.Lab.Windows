@@ -19,6 +19,7 @@ from lab.experiment import preview, preview_image, run_batch, load_image
 from lab.preprocess import preprocess, resize_for_processing, METHODS
 from lab.recompose import preview_cached, export_cached
 from lab.preferences import LabPreferences, DEFAULTS, valid_value
+from lab.run_progress import RunProgress, progress_html, duration
 
 ROOT = Path(__file__).resolve().parent / "results"
 BATCH_SCOPE = "__batch__"
@@ -146,12 +147,14 @@ def save_variant(state, selected, threshold, mode):
         raise gr.Error(str(exc)) from exc
 
 
-def progress_reporter(progress):
+def progress_reporter(progress, notify=None):
     started = time.monotonic()
     tile_started = started
 
     def report(page, pages, stage, done, total):
         nonlocal tile_started
+        if notify is not None:
+            notify(page, pages, stage, done, total)
         now = time.monotonic()
         elapsed = int(now - started)
         label = f"第 {page}/{pages} 张 · "
@@ -186,14 +189,14 @@ def progress_reporter(progress):
     return report
 
 
-def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress()):
+def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
     with _job_lock:
         if _active_cancel is not None:
             raise gr.Error("已有处理任务运行中")
-        cancel = threading.Event()
+        cancel = run_progress.claim(run_token) if run_progress is not None else threading.Event()
         _active_cancel = cancel
     try:
         comparison_engines = None
@@ -217,7 +220,12 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
                                  detect_edges=bool(cloud_edges), orient=bool(cloud_orient), consent=bool(cloud_consent))
         else:
             raise ValueError("Unknown engine")
-        folder, rows, archive = run_batch(paths, engine, ROOT, progress=progress_reporter(progress),
+        if run_progress is not None:
+            items = [f"图片 {i // len(chosen) + 1}/{len(files)} · {path.name} · {dict((v, k) for k, v in PREPROCESS_CHOICES).get(candidate.preprocessing, candidate.preprocessing)}"
+                     for i, (path, candidate) in enumerate(pairs)] if comparison_engines is not None else [f"图片 {i}/{len(paths)} · {path.name}" for i, path in enumerate(paths, 1)]
+            run_progress.set_items(run_token, items)
+        notify = (lambda *event: run_progress.report(run_token, *event)) if run_progress is not None else None
+        folder, rows, archive = run_batch(paths, engine, ROOT, progress=progress_reporter(progress, notify),
                                           max_edge=int(max_edge), cancel=cancel, comparison_engines=comparison_engines)
     except Exception as exc:
         raise gr.Error(str(exc)) from exc
@@ -236,6 +244,8 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
               (r.get("performance") or {}).get("log_id"),
               (f"{r.get('output_width')}×{r.get('output_height')}" if r.get("output_width") else ""), r.get("error", "")] for r in rows]
     status = f"{'已取消' if any(r['status'] in ('cancelled', 'skipped') for r in rows) else '处理结束'} · 成功 {len(pages)}/{len(rows)} 页"
+    if run_progress is not None:
+        run_progress.mark_ready(run_token, rows)
     return state, str(archive), table, status
 
 
@@ -517,16 +527,33 @@ def adjust_with_preferences(store, field, state, selection, recalled,
     return (*result, gr.skip())
 
 
+WORKSPACE_CSS = """
+#lab-run-progress { position: sticky; top: 0; z-index: 5; background: var(--block-background-fill); }
+.lab-progress-content { min-height: 120px; display: grid; gap: 3px; font-variant-numeric: tabular-nums; }
+.lab-progress-content progress { width: 100%; height: 10px; }
+.lab-progress-item { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#lab-zoom-toolbar { overflow: visible; }
+"""
+
+
+def reset_view(state, selection, recalled, reference, kind):
+    if not scope_matches(state, selection, recalled):
+        return skipped(9)
+    return (1, 50, 50, *render_scoped(state, selection, recalled, reference, 50, 50, 1, kind))
+
+
 def build_app(preferences_path=None):
     store = LabPreferences(preferences_path if preferences_path is not None else ROOT / "lab_preferences.json")
     defaults = store.load()
-    with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab", js=SLIDER_KEYBOARD_JS) as demo:
+    runs = RunProgress()
+    with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab", js=SLIDER_KEYBOARD_JS, css=WORKSPACE_CSS) as demo:
         gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
         pending = gr.State()
         pending_archive = gr.State()
         pending_table = gr.State()
         pending_status = gr.State()
+        run_token = gr.Textbox(visible=False)
         recalled_scope = gr.Textbox(value=scope_key(None, BATCH_SCOPE), visible=False)
         batch_threshold = gr.State(defaults["batch_threshold"])
         batch_mode = gr.State(defaults["batch_mode"])
@@ -581,14 +608,20 @@ def build_app(preferences_path=None):
             with gr.Row():
                 execute = gr.Button("执行处理", variant="primary")
                 cancel_button = gr.Button("取消当前处理", variant="stop")
-        status = gr.Textbox(label="处理状态", interactive=False)
+        status = gr.Textbox(label="上次发布结果", interactive=False)
+        live_progress = gr.HTML(progress_html(runs.snapshot()), elem_id="lab-run-progress")
+        ticker = gr.Timer(0.4)
         with gr.Tabs():
             with gr.Tab("结果比较"):
-                with gr.Row():
-                    page = gr.Dropdown(choices=[("下次批量执行", BATCH_SCOPE)], value=BATCH_SCOPE, label="合成作用对象", interactive=True)
-                    zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率", elem_classes=["lab-commit-slider"])
-                    x = gr.Slider(0, 100, value=50, label="中心 X (%)", elem_classes=["lab-commit-slider"])
-                    y = gr.Slider(0, 100, value=50, label="中心 Y (%)", elem_classes=["lab-commit-slider"])
+                page = gr.Dropdown(choices=[("下次批量执行", BATCH_SCOPE)], value=BATCH_SCOPE, label="合成作用对象", interactive=True)
+                with gr.Group(elem_id="lab-zoom-toolbar"):
+                    gr.Markdown("### 结果比较工具栏 · 查看倍率（不改变输出尺寸）")
+                    with gr.Row():
+                        zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率（倍）", elem_classes=["lab-commit-slider"], min_width=200)
+                        reset_zoom = gr.Button("恢复全图", min_width=100, scale=0)
+                    with gr.Row():
+                        x = gr.Slider(0, 100, value=50, label="中心 X (%)", elem_classes=["lab-commit-slider"], min_width=160)
+                        y = gr.Slider(0, 100, value=50, label="中心 Y (%)", elem_classes=["lab-commit-slider"], min_width=160)
                 reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value=defaults["reference"], label="比较基准")
                 comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value=defaults["comparison_mode"], label="查看方式")
                 with gr.Row(visible=defaults["comparison_mode"] == "side") as side_views:
@@ -630,10 +663,46 @@ def build_app(preferences_path=None):
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
         process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent]
         process_outputs = [pending, pending_archive, pending_table, pending_status]
-        execution = execute.click(process, process_inputs, process_outputs, concurrency_limit=1, show_progress="full", concurrency_id="process")
+        def progress_view():
+            snapshot = runs.snapshot()
+            return (progress_html(snapshot), gr.update(interactive=not snapshot["active"]),
+                    gr.update(interactive=not snapshot["active"]),
+                    gr.update(interactive=snapshot["active"]))
+
+        progress_outputs = [live_progress, execute, experiment_execute, cancel_button]
+
+        def reserve_run():
+            try:
+                return runs.reserve()
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from exc
+
+        def execute_run(token, *args):
+            try:
+                return process(*args, progress=lambda *a, **kw: None,
+                               run_progress=runs, run_token=token)
+            except Exception:
+                runs.finish(token, failed=True)
+                raise
+
+        def execute_experiment(token, *args):
+            if args[1] not in ("straidr", "strnet2"):
+                runs.finish(token, failed=True)
+                raise gr.Error("多方案对比仅支持本地 AI 引擎")
+            return execute_run(token, *args)
+
+        def request_cancel():
+            runs.request_cancel()
+
+        ticker.tick(progress_view, outputs=progress_outputs, queue=False, show_progress="hidden")
+        demo.load(progress_view, outputs=progress_outputs, queue=False, show_progress="hidden")
+        start = execute.click(reserve_run, outputs=run_token, queue=False, show_progress="hidden")
+        experiment_start = experiment_execute.click(reserve_run, outputs=run_token, queue=False, show_progress="hidden")
+        execution = start.success(execute_run, [run_token, *process_inputs], process_outputs,
+                                  concurrency_limit=1, show_progress="hidden", concurrency_id="process")
         experiment_inputs = [experiment_methods if control is methods else control for control in process_inputs]
-        experiment_execution = experiment_execute.click(process_experiment, experiment_inputs, process_outputs,
-                                                        concurrency_limit=1, show_progress="full", concurrency_id="process")
+        experiment_execution = experiment_start.success(execute_experiment, [run_token, *experiment_inputs], process_outputs,
+                                                        concurrency_limit=1, show_progress="hidden", concurrency_id="process")
         engine_name.change(cloud_visibility, engine_name, cloud_settings, queue=False)
         engine_name.change(lambda name: gr.update(visible=name != "baidu-v2"), engine_name, preprocess_group, queue=False)
         engine_name.change(lambda: False, None, cloud_consent, queue=False)
@@ -660,8 +729,19 @@ def build_app(preferences_path=None):
         # Heavy inference produces pending data; only the serial workspace queue publishes a new batch.
         commit_inputs = [pending, pending_archive, pending_table, pending_status, batch_threshold, batch_mode, reference, x, y, zoom, kind]
         commit_outputs = [state, page, archive, table, status, *workspace_outputs]
-        execution.success(commit_batch, commit_inputs, commit_outputs, concurrency_id="workspace")
-        experiment_execution.success(commit_batch, commit_inputs, commit_outputs, concurrency_id="workspace")
+        def publish_run(token, *args):
+            if not runs.can_commit(token):
+                return skipped(len(commit_outputs))
+            try:
+                result = commit_batch(*args)
+            except Exception:
+                runs.finish(token, failed=True)
+                raise
+            runs.finish(token)
+            return result
+
+        execution.success(publish_run, [run_token, *commit_inputs], commit_outputs, concurrency_id="workspace")
+        experiment_execution.success(publish_run, [run_token, *commit_inputs], commit_outputs, concurrency_id="workspace")
         page.input(workspace_select_ui, workspace_inputs, workspace_outputs, concurrency_id="workspace", trigger_mode="multiple")
         # The hidden textbox travels with the browser event, unlike server-side gr.State.
         policy_prefix = [state, page, recalled_scope, batch_threshold, batch_mode]
@@ -676,7 +756,10 @@ def build_app(preferences_path=None):
         mode.input(persisted_mode, [*policy_prefix, mode, *view_inputs], [*policy_outputs, preference_notice], concurrency_id="workspace", trigger_mode="multiple")
         threshold.release(persisted_threshold, [*policy_prefix, threshold, *view_inputs], [*policy_outputs, preference_notice], concurrency_id="workspace", trigger_mode="multiple")
         variant_save.click(save_scoped, [state, page, recalled_scope], variant_zip, concurrency_id="workspace")
-        cancel_button.click(cancel_current, outputs=status, queue=False, show_progress="hidden")
+        cancel_button.click(request_cancel, queue=False, show_progress="hidden")
+        reset_zoom.click(reset_view, [state, page, recalled_scope, reference, kind],
+                         [zoom, x, y, original, result, mask, current_mask, wipe, comparison_notice],
+                         concurrency_id="workspace", show_progress="hidden")
         for control in (reference, kind):
             control.input(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace")
         for control in (x, y, zoom):
