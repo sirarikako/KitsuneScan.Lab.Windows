@@ -1,0 +1,97 @@
+from lab.run_progress import RunProgress, progress_html
+import pytest
+
+
+def test_progress_lifecycle_and_real_tiles():
+    now = [0]
+    runs = RunProgress(lambda: now[0])
+    token = runs.reserve()
+    assert runs.snapshot()["status"] == "等待执行"
+    with pytest.raises(ValueError):
+        runs.reserve()
+    runs.claim(token)
+    runs.set_items(token, ["图片 1/2 · a · adaptive", "图片 1/2 · a · gray",
+                           "图片 2/2 · b · adaptive", "图片 2/2 · b · gray"])
+    runs.report(token, 1, 4, "tiles", 0, 8)
+    now[0] = 12
+    runs.report(token, 1, 4, "tiles", 3, 8)
+    s = runs.snapshot()
+    assert s["remaining"] == 20 and s["elapsed"] == 12
+    assert s["fraction"] == pytest.approx(.95 * 3 / 8 / 4)
+    assert "adaptive" in progress_html(s)
+    runs.report(token, 1, 4, "page_done")
+    runs.report(token, 2, 4, "loading")
+    assert runs.snapshot()["fraction"] == .25
+    assert runs.snapshot()["total"] == 0
+    runs.report(token, 4, 4, "archive")
+    runs.report(token, 4, 4, "complete")
+    assert runs.snapshot()["fraction"] < 1
+    runs.mark_ready(token, [{"status": "ok"}] * 4)
+    assert runs.can_commit(token)
+    runs.finish(token)
+    assert runs.snapshot()["fraction"] == 1
+    assert runs.snapshot()["status"] == "处理完成"
+
+
+@pytest.mark.parametrize("rows,status", [
+    (["ok", "error"], "部分处理失败"),
+    (["error"], "处理失败"),
+    (["ok", "cancelled", "skipped"], "已取消"),
+])
+def test_terminal_states_and_stale_events(rows, status):
+    runs = RunProgress()
+    token = runs.reserve()
+    runs.claim(token)
+    if "cancelled" in rows:
+        assert runs.request_cancel()
+        runs.report(token, 2, 3, "cancelled")
+        assert runs.snapshot()["status"] == "正在取消"
+    runs.mark_ready(token, [{"status": v} for v in rows])
+    runs.finish(token)
+    assert runs.snapshot()["status"] == status
+    assert runs.snapshot()["fraction"] < 1
+    fresh = runs.reserve()
+    runs.claim(fresh)
+    runs.report(token, 1, 1, "complete")
+    runs.finish(token, failed=True)
+    assert runs.snapshot()["status"] == "正在处理"
+    runs.finish(fresh, failed=True)
+    assert runs.snapshot()["status"] == "处理失败"
+
+
+def test_waiting_expiration_and_cancellation():
+    now = [0]
+    runs = RunProgress(lambda: now[0])
+    token = runs.reserve()
+    runs.request_cancel()
+    cancel = runs.claim(token)
+    assert cancel.is_set()
+    runs.finish(token, failed=True)
+    old = runs.reserve()
+    now[0] = 61
+    fresh = runs.reserve()
+    assert fresh != old
+    with pytest.raises(ValueError):
+        runs.claim(old)
+
+
+def test_html_escapes_file_name():
+    runs = RunProgress()
+    token = runs.reserve()
+    runs.claim(token)
+    runs.set_items(token, ["<script>"])
+    runs.report(token, 1, 1, "reading")
+    assert "<script>" not in progress_html(runs.snapshot())
+
+
+def test_reset_view_is_scoped(monkeypatch):
+    import app
+    state = {"folder": "/runs/current", "pages": ["page-001"]}
+    selected = app.page_key(state, "page-001")
+    called = []
+    monkeypatch.setattr(app, "workspace_render", lambda *args: called.append(args) or (None,) * 6)
+    result = app.reset_view(state, selected, app.scope_key(state, "page-001"), "original", "mask")
+    assert result[:3] == (1, 50, 50)
+    assert called[0][3:6] == (50, 50, 1)
+    app.reset_view(state, selected, "stale", "original", "mask")
+    assert len(called) == 1
