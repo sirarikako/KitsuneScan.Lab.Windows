@@ -265,3 +265,53 @@ def test_build_loads_preferences_and_never_restores_cloud_consent(tmp_path, monk
         def python(self): raise RuntimeError("missing")
     monkeypatch.setattr(app, "StraidrEngine", Missing)
     assert "模型或运行环境不可用" in app.environment_warning("strnet2", "cpu")
+
+
+def test_threshold_float_tail_is_canonicalized_before_update_and_persistence(tmp_path, monkeypatch):
+    import json
+    from lab.preferences import LabPreferences
+    store = LabPreferences(tmp_path / "prefs.json")
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001"],
+             "policies": {"page-001": (0.5, "full")}}
+    monkeypatch.setattr(app, "workspace_render", lambda *args: (None,) * 6)
+    args = ("model_input", 50, 50, 1, "mask")
+    recalled = app.scope_key(state, app.BATCH_SCOPE)
+    result = app.adjust_with_preferences(store, "threshold", state, app.BATCH_SCOPE,
+                                         recalled, 0.5, "full", 0.30000000000000004, *args)
+    assert result[1] == 0.3
+    assert store.load()["batch_threshold"] == 0.3
+    assert json.loads(store.path.read_text(encoding="utf-8"))["batch_threshold"] == 0.3
+    result = app.adjust_with_preferences(store, "threshold", state, app.BATCH_SCOPE,
+                                         recalled, 0.3, "full", 0.6000000000000001, *args)
+    assert result[1] == 0.6
+    assert store.load()["batch_threshold"] == 0.6
+
+    selection = app.page_key(state, "page-001")
+    result = app.adjust_with_preferences(store, "threshold", state, selection,
+                                         app.scope_key(state, "page-001"), 0.6, "full",
+                                         0.30000000000000004, *args)
+    assert result[0]["policies"]["page-001"] == (0.3, "full")
+    assert store.load()["batch_threshold"] == 0.6
+
+
+def test_threshold_rejects_invalid_input_without_mutating_state_or_disk(tmp_path, monkeypatch):
+    import gradio as gr
+    from lab.preferences import LabPreferences
+    store = LabPreferences(tmp_path / "prefs.json")
+    store.update({"batch_threshold": 0.3})
+    before = store.path.read_bytes()
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001"],
+             "policies": {"page-001": (0.3, "full")}}
+    def unexpected_render(*args):
+        raise AssertionError("Invalid threshold must not trigger rendering")
+    monkeypatch.setattr(app, "workspace_render", unexpected_render)
+    args = ("model_input", 50, 50, 1, "mask")
+    for value in (0.33, 0.300001, True, False, "0.3", None, 0.04, 0.96,
+                  float("nan"), float("inf"), -float("inf")):
+        for selection, recalled in ((app.BATCH_SCOPE, app.scope_key(state, app.BATCH_SCOPE)),
+                                    (app.page_key(state, "page-001"), app.scope_key(state, "page-001"))):
+            result = app.adjust_with_preferences(store, "threshold", state, selection,
+                                                 recalled, 0.3, "full", value, *args)
+            assert result == (gr.skip(),) * 12
+            assert state["policies"]["page-001"] == (0.3, "full")
+            assert store.path.read_bytes() == before

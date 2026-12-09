@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import time
 import threading
 from dataclasses import replace
@@ -490,10 +491,22 @@ def persist_preference(store, key, value):
 def adjust_with_preferences(store, field, state, selection, recalled,
                             batch_threshold, batch_mode, value, reference, x, y, zoom, kind):
     # Canonicalize number-box input with the same strict range/step rule as the store.
-    key = "batch_mode" if field == "mode" else "batch_threshold"
-    if value != valid_value(key, value) or isinstance(value, bool):
+    if field == "mode":
+        key = "batch_mode"
+        if type(value) is not str or value not in ("full", "masked"):
+            return (*skipped(11), gr.skip())
+        canonical = valid_value(key, value)
+    elif field == "threshold":
+        key = "batch_threshold"
+        # Check type and bounds before normalization (valid_value falls back on invalid input).
+        if type(value) not in (int, float) or not 0.05 <= value <= 0.95:
+            return (*skipped(11), gr.skip())
+        canonical = valid_value(key, value)
+        if not math.isclose(value, canonical, abs_tol=1e-8, rel_tol=0):
+            return (*skipped(11), gr.skip())
+    else:
         return (*skipped(11), gr.skip())
-    result = adjust_field(state, selection, recalled, batch_threshold, batch_mode, value,
+    result = adjust_field(state, selection, recalled, batch_threshold, batch_mode, canonical,
                           field, reference, x, y, zoom, kind)
     # Only a successfully accepted edit of the next-batch defaults persists.
     # Current-page policy edits never modify the saved defaults.
