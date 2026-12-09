@@ -189,14 +189,14 @@ def progress_reporter(progress, notify=None):
     return report
 
 
-def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None):
+def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
     with _job_lock:
         if _active_cancel is not None:
             raise gr.Error("已有处理任务运行中")
-        cancel = run_progress.claim(run_token) if run_progress is not None else threading.Event()
+        cancel = run_cancel if run_cancel is not None else threading.Event()
         _active_cancel = cancel
     try:
         comparison_engines = None
@@ -606,8 +606,8 @@ def build_app(preferences_path=None):
             environment_notice = gr.Markdown(environment_warning(defaults["engine_name"], defaults["device"]))
             reset_preferences = gr.Button("恢复默认参数")
             with gr.Row():
-                execute = gr.Button("执行处理", variant="primary")
-                cancel_button = gr.Button("取消当前处理", variant="stop")
+                execute = gr.Button("执行处理", variant="primary", elem_id="lab-execute")
+                cancel_button = gr.Button("取消当前处理", variant="stop", interactive=False, elem_id="lab-cancel")
         status = gr.Textbox(label="上次发布结果", interactive=False)
         live_progress = gr.HTML(progress_html(runs.snapshot()), elem_id="lab-run-progress")
         ticker = gr.Timer(0.4)
@@ -617,11 +617,11 @@ def build_app(preferences_path=None):
                 with gr.Group(elem_id="lab-zoom-toolbar"):
                     gr.Markdown("### 结果比较工具栏 · 查看倍率（不改变输出尺寸）")
                     with gr.Row():
-                        zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率（倍）", elem_classes=["lab-commit-slider"], min_width=200)
-                        reset_zoom = gr.Button("恢复全图", min_width=100, scale=0)
+                        zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率（倍）", elem_id="lab-view-zoom", elem_classes=["lab-commit-slider"], min_width=200)
+                        reset_zoom = gr.Button("恢复全图", min_width=100, scale=0, elem_id="lab-reset-zoom")
                     with gr.Row():
-                        x = gr.Slider(0, 100, value=50, label="中心 X (%)", elem_classes=["lab-commit-slider"], min_width=160)
-                        y = gr.Slider(0, 100, value=50, label="中心 Y (%)", elem_classes=["lab-commit-slider"], min_width=160)
+                        x = gr.Slider(0, 100, value=50, label="中心 X (%)", elem_id="lab-view-x", elem_classes=["lab-commit-slider"], min_width=160)
+                        y = gr.Slider(0, 100, value=50, label="中心 Y (%)", elem_id="lab-view-y", elem_classes=["lab-commit-slider"], min_width=160)
                 reference = gr.Radio([("模型输入（如有）", "model_input"), ("处理前原图", "original"), ("AI 原始输出（如有）", "ai_raw")], value=defaults["reference"], label="比较基准")
                 comparison_mode = gr.Radio([("并排比较", "side"), ("滑杆比较", "wipe")], value=defaults["comparison_mode"], label="查看方式")
                 with gr.Row(visible=defaults["comparison_mode"] == "side") as side_views:
@@ -654,7 +654,7 @@ def build_app(preferences_path=None):
                     experiment_methods = gr.CheckboxGroup(PREPROCESS_CHOICES, value=defaults["experiment_methods"], label="实验预处理方案")
                     with gr.Row():
                         experiment_preview = gr.Button("预览各方案（无需 AI）")
-                        experiment_execute = gr.Button("开始多方案对比", variant="primary")
+                        experiment_execute = gr.Button("开始多方案对比", variant="primary", elem_id="lab-experiment-execute")
                     experiment_gallery = gr.Gallery(label="首张图片各实验方案模型输入", columns=3, object_fit="contain", format="png")
                     experiment_status = gr.Textbox(label="实验预览状态", interactive=False)
                 table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "预处理", "彩笔预擦除", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "云端请求(s)", "百度 log_id", "输出尺寸", "错误"], interactive=False)
@@ -678,15 +678,24 @@ def build_app(preferences_path=None):
                 raise gr.Error(str(exc)) from exc
 
         def execute_run(token, *args):
+            # A duplicate or stale chained event must not finish the legitimate run.
+            try:
+                cancel = runs.claim(token)
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from exc
             try:
                 return process(*args, progress=lambda *a, **kw: None,
-                               run_progress=runs, run_token=token)
+                               run_progress=runs, run_token=token, run_cancel=cancel)
             except Exception:
                 runs.finish(token, failed=True)
                 raise
 
         def execute_experiment(token, *args):
             if args[1] not in ("straidr", "strnet2"):
+                try:
+                    runs.claim(token)
+                except ValueError as exc:
+                    raise gr.Error(str(exc)) from exc
                 runs.finish(token, failed=True)
                 raise gr.Error("多方案对比仅支持本地 AI 引擎")
             return execute_run(token, *args)
@@ -730,7 +739,7 @@ def build_app(preferences_path=None):
         commit_inputs = [pending, pending_archive, pending_table, pending_status, batch_threshold, batch_mode, reference, x, y, zoom, kind]
         commit_outputs = [state, page, archive, table, status, *workspace_outputs]
         def publish_run(token, *args):
-            if not runs.can_commit(token):
+            if not runs.begin_publish(token):
                 return skipped(len(commit_outputs))
             try:
                 result = commit_batch(*args)
