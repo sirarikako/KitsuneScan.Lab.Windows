@@ -542,11 +542,41 @@ def reset_view(state, selection, recalled, reference, kind):
     return (1, 50, 50, *render_scoped(state, selection, recalled, reference, 50, 50, 1, kind))
 
 
+class WorkspaceBlocks(gr.Blocks):
+    """Finalize a publication only after Gradio 5.49.1 process_api succeeds.
+
+    process_api awaits component postprocess_data (including file cache moves)
+    after the callback returns. A browser-side success/failure chain would
+    require another request and could be lost on disconnect.
+    """
+
+    def __init__(self, runs, **kwargs):
+        self.runs = runs
+        self.publish_callback = None
+        super().__init__(**kwargs)
+
+    async def process_api(self, block_fn, inputs, *args, **kwargs):
+        fn = self.fns[block_fn] if isinstance(block_fn, int) else block_fn
+        if self.publish_callback is None or fn.fn is not self.publish_callback:
+            return await super().process_api(block_fn, inputs, *args, **kwargs)
+        token = inputs[0] if inputs else None
+        if not self.runs.begin_publish(token):
+            # Reject before touching session state or claiming another run.
+            raise gr.Error("结果发布任务已失效或已执行")
+        try:
+            response = await super().process_api(block_fn, inputs, *args, **kwargs)
+        except BaseException:
+            self.runs.finish(token, failed=True)
+            raise
+        self.runs.finish(token)
+        return response
+
+
 def build_app(preferences_path=None):
     store = LabPreferences(preferences_path if preferences_path is not None else ROOT / "lab_preferences.json")
     defaults = store.load()
     runs = RunProgress()
-    with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab", js=SLIDER_KEYBOARD_JS, css=WORKSPACE_CSS) as demo:
+    with WorkspaceBlocks(runs, analytics_enabled=False, title="KitsuneScan Lab", js=SLIDER_KEYBOARD_JS, css=WORKSPACE_CSS) as demo:
         gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
         pending = gr.State()
@@ -667,7 +697,7 @@ def build_app(preferences_path=None):
             snapshot = runs.snapshot()
             return (progress_html(snapshot), gr.update(interactive=not snapshot["active"]),
                     gr.update(interactive=not snapshot["active"]),
-                    gr.update(interactive=snapshot["active"]))
+                    gr.update(interactive=snapshot["cancelable"]))
 
         progress_outputs = [live_progress, execute, experiment_execute, cancel_button]
 
@@ -739,16 +769,9 @@ def build_app(preferences_path=None):
         commit_inputs = [pending, pending_archive, pending_table, pending_status, batch_threshold, batch_mode, reference, x, y, zoom, kind]
         commit_outputs = [state, page, archive, table, status, *workspace_outputs]
         def publish_run(token, *args):
-            if not runs.begin_publish(token):
-                return skipped(len(commit_outputs))
-            try:
-                result = commit_batch(*args)
-            except Exception:
-                runs.finish(token, failed=True)
-                raise
-            runs.finish(token)
-            return result
+            return commit_batch(*args)
 
+        demo.publish_callback = publish_run
         execution.success(publish_run, [run_token, *commit_inputs], commit_outputs, concurrency_id="workspace")
         experiment_execution.success(publish_run, [run_token, *commit_inputs], commit_outputs, concurrency_id="workspace")
         page.input(workspace_select_ui, workspace_inputs, workspace_outputs, concurrency_id="workspace", trigger_mode="multiple")
