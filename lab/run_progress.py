@@ -36,6 +36,7 @@ class Run:
     ready_at: float | None = None
     publishing: bool = False
     archiving: bool = False
+    final_export: bool = False
     cancel: Event = field(default_factory=Event)
     items: tuple = ()
     page: int = 0
@@ -101,7 +102,7 @@ class RunProgress:
 
     @staticmethod
     def _can_cancel(r):
-        return (r.status in ACTIVE and not r.archiving and not r.ready
+        return (r.status in ACTIVE and not r.final_export and not r.archiving and not r.ready
                 and not r.publishing and not r.cancel.is_set())
 
     def request_cancel(self):
@@ -126,6 +127,11 @@ class RunProgress:
                     r.done = r.total = 0
                     r.tile_started = None
                 r.page = page
+            # The final exporting notification is sent BEFORE the final cancel
+            # check. Once this lock closes the gate, no accepted request can
+            # slip between that check and the irreversible writes.
+            if page == pages and stage in ("exporting", "page_done", "page_error"):
+                r.final_export = True
             r.stage = STAGES.get(stage, stage)
             r.remaining = None
             fraction = r.fraction
