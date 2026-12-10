@@ -139,13 +139,16 @@ def test_cancel_rejected_during_archive_and_publication():
     runs = RunProgress()
     token = runs.reserve()
     cancel = runs.claim(token)
-    runs.report(token, 1, 1, "exporting")
-    assert runs.snapshot()["cancelable"]  # per-page saving is still cancellable
-    runs.report(token, 1, 1, "archive")
+    runs.report(token, 1, 2, "exporting")
+    assert runs.snapshot()["cancelable"]  # earlier-page saving is still cancellable
+    runs.report(token, 2, 2, "exporting")
+    assert not runs.snapshot()["cancelable"]
+    assert not runs.request_cancel()
+    runs.report(token, 2, 2, "archive")
     assert not runs.snapshot()["cancelable"]
     assert not runs.request_cancel()
     assert not cancel.is_set()
-    runs.report(token, 1, 1, "complete")
+    runs.report(token, 2, 2, "complete")
     assert not runs.request_cancel()
     runs.mark_ready(token, [{"status": "ok"}])
     assert not runs.request_cancel()
@@ -296,3 +299,82 @@ def test_gradio_publication_postprocessing_failure_releases_run(tmp_path, monkey
         publish_batch(fresh)
     assert session[published._id] == c
     assert runs.snapshot()["status"] == "处理完成"
+
+
+@pytest.mark.parametrize("pages,phase,expected", [
+    (1, "before_final_export", ["cancelled"]),
+    (1, "during_final_write", ["ok"]),
+    (3, "during_earlier_write", ["ok", "cancelled", "skipped"]),
+    (3, "before_final_export", ["ok", "ok", "cancelled"]),
+    (3, "during_final_write", ["ok", "ok", "ok"]),
+])
+def test_real_batch_final_write_cancellation_boundary(tmp_path, monkeypatch, pages, phase, expected):
+    """Inject requests at exact boundaries; no sleeps or real thread timing."""
+    import json
+    import zipfile
+    from pathlib import Path
+    from PIL import Image
+    from lab.engines import ColorEngine
+    from lab.experiment import run_batch
+
+    source = tmp_path / "input.png"
+    Image.new("RGB", (16, 16), "white").save(source)
+    runs = RunProgress()
+    token = runs.reserve()
+    cancel = runs.claim(token)
+    observations = []
+    events = []
+
+    def request():
+        before = runs.snapshot()
+        accepted = runs.request_cancel()
+        after = runs.snapshot()
+        observations.append((before["cancelable"], accepted, after["status"], cancel.is_set()))
+
+    def report(page, count, stage, done, total):
+        events.append((page, stage))
+        if phase == "before_final_export" and page == count and stage == "exporting":
+            # Request wins the race before the gate is closed. It must be
+            # honored by the actual final check, not disappear into a success.
+            request()
+        runs.report(token, page, count, stage, done, total)
+
+    original_save = Image.Image.save
+    def save(image, fp, *args, **kwargs):
+        if isinstance(fp, Path) and fp.name == "original.png":
+            page = int(fp.parent.name.split("-")[-1])
+            if ((phase == "during_earlier_write" and page == 1)
+                    or (phase == "during_final_write" and page == pages)):
+                request()
+        return original_save(image, fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", save)
+    folder, rows, archive = run_batch([source] * pages, ColorEngine(), tmp_path / "results",
+                                      progress=report, cancel=cancel)
+    assert [row["status"] for row in rows] == expected
+    assert len(observations) == 1
+    if "cancelled" in expected:
+        assert observations == [(True, True, "正在取消", True)]
+    else:
+        assert observations == [(False, False, "正在保存及打包", False)]
+    assert not runs.snapshot()["cancelable"]
+    assert not runs.request_cancel()
+    assert runs.snapshot()["fraction"] < 1
+    assert json.loads((folder / "summary.json").read_text(encoding="utf-8")) == rows
+    with zipfile.ZipFile(archive) as z:
+        assert json.loads(z.read("summary.json")) == rows
+        for index, status in enumerate(expected, 1):
+            name = f"page-{index:03d}/original.png"
+            assert (name in z.namelist()) == (status == "ok")
+    runs.mark_ready(token, rows)
+    assert runs.begin_publish(token)
+    assert not runs.request_cancel()
+    runs.finish(token)
+    s = runs.snapshot()
+    assert s["success"] == expected.count("ok")
+    if "cancelled" in expected:
+        assert s["status"] == "已取消"
+        assert s["fraction"] < 1
+    else:
+        assert s["status"] == "处理完成"
+        assert s["fraction"] == 1
