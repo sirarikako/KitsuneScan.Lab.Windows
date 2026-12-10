@@ -74,12 +74,14 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             # slip into the gap between the check and the irreversible writes.
             final_page = i == len(paths)
             if final_page:
+                elapsed = time.perf_counter() - started
                 notify("exporting")
-            check_cancel(cancel)
-            elapsed = time.perf_counter() - started
-            if not final_page:
+                check_cancel(cancel)
+            else:
                 # Keep the existing earlier-page rule: finish writing this page,
                 # then honor cancellation at the next page's entry check.
+                check_cancel(cancel)
+                elapsed = time.perf_counter() - started
                 notify("exporting")
             changed = None if cloud else difference_mask(image, result.image)
             page.mkdir()
