@@ -21,9 +21,25 @@ class CompositionConfig:
     dilation_radius: int = 0
     expansion_target: str = "replacement_only"
     base: str = "legacy"
+    connected_seed_threshold: float = 0.8
+    connected_candidate_threshold: float = 0.1
+    connected_max_distance: int = 4
+    connected_restrict_near_original_ink: bool = True
+    residual_enabled: bool = False
+    residual_min_candidate_score: float = 0.15
+    residual_max_neighbor_distance: int = 2
+    residual_max_component_area: int = 400
+    residual_min_score_pixel_ratio: float = 0.35
+    noise_enabled: bool = False
+    noise_max_area: int = 16
+    noise_min_score_evidence: float = 0.15
+    noise_require_near_ai_erased: bool = True
+    noise_max_neighbor_distance: int = 4
 
     def __post_init__(self):
-        for name in ("threshold", "hard_erase_threshold"):
+        for name in ("threshold", "hard_erase_threshold", "connected_seed_threshold",
+                     "connected_candidate_threshold", "residual_min_candidate_score",
+                     "residual_min_score_pixel_ratio", "noise_min_score_evidence"):
             value = getattr(self, name)
             if (isinstance(value, bool) or not isinstance(value, Real)
                     or not 0 <= value <= 1 or not math.isfinite(value)):
@@ -32,7 +48,7 @@ class CompositionConfig:
             raise ValueError("Unknown output mode")
         if self.mode == "hybrid" and self.threshold > self.hard_erase_threshold:
             raise ValueError("Hybrid thresholds out of order")
-        if self.expansion_mode not in ("none", "morphological"):
+        if self.expansion_mode not in ("none", "morphological", "hysteresis_connected"):
             raise ValueError("Unknown expansion mode")
         if (isinstance(self.dilation_radius, bool) or not isinstance(self.dilation_radius, Integral)
                 or not 0 <= self.dilation_radius <= 8):
@@ -41,10 +57,36 @@ class CompositionConfig:
             raise ValueError("Unknown expansion target")
         if self.base not in ("legacy", "model_input"):
             raise ValueError("Unknown composition base")
+        if (self.expansion_mode == "hysteresis_connected"
+                and self.connected_candidate_threshold > self.connected_seed_threshold):
+            raise ValueError("Connected thresholds out of order")
+        for name in ("connected_restrict_near_original_ink", "residual_enabled",
+                     "noise_enabled", "noise_require_near_ai_erased"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"Invalid {name}")
+        for name, maximum in (("connected_max_distance", 12),
+                              ("residual_max_neighbor_distance", 12),
+                              ("residual_max_component_area", 5000),
+                              ("noise_max_area", 200), ("noise_max_neighbor_distance", 12)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or not 1 <= value <= maximum:
+                raise ValueError(f"Invalid {name}")
 
     @property
     def effective_radius(self):
         return int(self.dilation_radius) if self.mode != "full" and self.expansion_mode == "morphological" else 0
+
+    @property
+    def effective_connected_distance(self):
+        return int(self.connected_max_distance) if self.mode != "full" and self.expansion_mode == "hysteresis_connected" else 0
+
+    @property
+    def has_expansion(self):
+        return bool(self.effective_radius or self.effective_connected_distance)
+
+    @property
+    def has_spatial(self):
+        return self.has_expansion or self.residual_enabled or self.noise_enabled
 
     @classmethod
     def from_parameters(cls, parameters):

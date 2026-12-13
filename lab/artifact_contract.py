@@ -72,6 +72,8 @@ REGISTRY = {
         Diagnostic("ai_expanded_mask", "AI 扩张掩膜（含种子）", "composition", "INFERENCE", "expanded_targets_including_seeds", True, True, data_type="gray8"),
         Diagnostic("actual_erased_mask", "实际擦除墨迹", "composition", "INFERENCE", "input_ink_to_nonink", True, True, data_type="gray8"),
         Diagnostic("added_ink_mask", "新增墨迹", "composition", "INFERENCE", "input_nonink_to_ink", True, True, data_type="gray8"),
+        Diagnostic("residual_cleanup_mask", "残留笔画清理掩膜", "composition", "INFERENCE", "residual_removed_components", True, True, data_type="gray8"),
+        Diagnostic("noise_cleanup_mask", "孤立噪点清理掩膜", "composition", "INFERENCE", "noise_removed_components", True, True, data_type="gray8"),
         Diagnostic("composed_inference", "推理网格合成结果", "composition", "INFERENCE", "composed_rgb"),
         Diagnostic("api_input", "API 输入", "cloud", "CLOUD_INPUT", "uploaded_image"),
     )

@@ -5,6 +5,8 @@ import shutil
 import time
 from pathlib import Path
 from functools import lru_cache
+from collections import OrderedDict
+from threading import RLock
 from uuid import uuid4
 
 import numpy as np
@@ -12,7 +14,13 @@ from PIL import Image
 
 from .pipeline_config import CompositionConfig
 from .artifact_contract import SCORE_SEMANTICS, SCHEMA_VERSION, REGISTRY
-from .postprocess import compose, validate_scores, P1_DIAGNOSTICS
+from .postprocess import compose, validate_scores, COMPOSITION_DIAGNOSTICS
+
+_SPATIAL_CACHE_LIMIT = 512 * 1024 * 1024
+_spatial_cache = OrderedDict()
+_spatial_lock = RLock()
+_spatial_bytes = 0
+_spatial_hits = 0
 
 
 def apply_policy(image, restored, score, threshold, mode, *, policy=None, model_input=None):
@@ -114,6 +122,8 @@ def _model_input_reference(page, meta, width, height):
         return "model_input.png" if method is not None or declared == "model_input.png" else None
     if method == "none" and declared in (None, legacy_base):
         return legacy_base
+    if snapshot is not None and parameters.get("composition") is not None:
+        raise ValueError("Missing or inconsistent actual model input for current snapshot")
     return None
 
 
@@ -123,7 +133,57 @@ def _read_rgb(page, name, bounds=None):
         return np.array(rgb if bounds is None else rgb.crop(bounds))
 
 
-def preview_cached(page, threshold, mode, x=50, y=50, zoom=1, *, policy=None):
+def clear_spatial_cache():
+    global _spatial_bytes, _spatial_hits
+    with _spatial_lock:
+        _spatial_cache.clear()
+        _spatial_bytes = _spatial_hits = 0
+
+
+def spatial_cache_info():
+    with _spatial_lock:
+        return {"entries": len(_spatial_cache), "bytes": _spatial_bytes, "hits": _spatial_hits}
+
+
+def _spatial_identity(page, base, model_name):
+    names = {"metadata.json", "score.npy", base, "ai_raw.png", "original.png"}
+    if model_name:
+        names.add(model_name)
+    return tuple((name, _score_signature(page / name)) for name in sorted(names))
+
+
+def _full_evaluation(page, score, policy, base, model_name):
+    global _spatial_bytes, _spatial_hits
+    identity = _spatial_identity(page, base, model_name)
+    key = (str(page.resolve()), identity, policy)
+    with _spatial_lock:
+        if key in _spatial_cache:
+            _spatial_hits += 1
+            _spatial_cache.move_to_end(key)
+            return _spatial_cache[key][0], True
+        for old in list(_spatial_cache):
+            if old[0] == key[0] and old[1] != identity:
+                _spatial_bytes -= _spatial_cache.pop(old)[1]
+        original = _read_rgb(page, base)
+        restored = _read_rgb(page, "ai_raw.png")
+        model = (original if model_name == base else _read_rgb(page, model_name)) if model_name else None
+        evaluated = compose(original, restored, score, policy, model_input=model, diagnostics=True)
+        if _spatial_identity(page, base, model_name) != identity:
+            raise ValueError("Cached artifacts changed during composition")
+        arrays = {id(a): a for a in (evaluated.image, evaluated.mask, *evaluated.diagnostics.values())}
+        size = sum(a.nbytes for a in arrays.values())
+        if size > _SPATIAL_CACHE_LIMIT:
+            raise ValueError("Spatial composition exceeds cache memory budget")
+        while _spatial_cache and _spatial_bytes + size > _SPATIAL_CACHE_LIMIT:
+            _spatial_bytes -= _spatial_cache.popitem(last=False)[1][1]
+        for array in arrays.values():
+            array.flags.writeable = False
+        _spatial_cache[key] = (evaluated, size)
+        _spatial_bytes += size
+        return evaluated, False
+
+
+def preview_cached(page, threshold, mode, x=50, y=50, zoom=1, *, policy=None, diagnostic=None):
     policy = _resolve_policy(threshold, mode, policy)
     page = Path(page)
     meta, score = cached_inputs(page)
@@ -135,23 +195,33 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1, *, policy=None):
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
     base = "color_result.png" if color_enabled else "original.png"
     model_name = _model_input_reference(page, meta, w, h)
-    # Spatial operations must see outside the visible viewport.
-    crop = None if policy.effective_radius else bounds
-    original = _read_rgb(page, base, crop)
-    restored = _read_rgb(page, "ai_raw.png", crop)
-    model_input = (original if model_name == base else _read_rgb(page, model_name, crop)) if model_name else None
-    evaluated = compose(original, restored, score if crop is None else score[top:top + ch, left:left + cw],
-                        policy, model_input=model_input)
-    result, mask = evaluated.image, evaluated.mask
-    if crop is None:
-        result = result[top:top + ch, left:left + cw]
-        mask = mask[top:top + ch, left:left + cw]
+    if diagnostic is not None and diagnostic not in COMPOSITION_DIAGNOSTICS:
+        raise ValueError("Unknown live composition diagnostic")
+    if policy.has_spatial:
+        evaluated, _ = _full_evaluation(page, score, policy, base, model_name)
+        def view(array):
+            return array[top:top + ch, left:left + cw]
+    else:
+        original = _read_rgb(page, base, bounds)
+        restored = _read_rgb(page, "ai_raw.png", bounds)
+        model_input = (original if model_name == base else _read_rgb(page, model_name, bounds)) if model_name else None
+        evaluated = compose(original, restored, score[top:top + ch, left:left + cw],
+                            policy, model_input=model_input, diagnostics=diagnostic is not None)
+        def view(array):
+            return array
+    result, mask = view(evaluated.image), view(evaluated.mask)
     if color_enabled:
         with Image.open(page / "color_mask.png") as color_mask:
             mask = np.maximum(mask, np.array(color_mask.convert("L").crop(bounds)))
     outputs = [Image.fromarray(result), Image.fromarray(mask)]
     for image, resampling in zip(outputs, (Image.Resampling.LANCZOS, Image.Resampling.NEAREST)):
         image.thumbnail((1600, 1600), resampling)
+    if diagnostic is not None:
+        array = evaluated.diagnostics.get(diagnostic)
+        image = None if array is None else Image.fromarray(view(array))
+        if image is not None:
+            image.thumbnail((1600, 1600), Image.Resampling.NEAREST if REGISTRY[diagnostic].nearest else Image.Resampling.LANCZOS)
+        outputs.append(image)
     return tuple(outputs)
 
 
@@ -162,14 +232,15 @@ def export_cached(page, root, threshold, mode, *, policy=None):
     meta, score = cached_inputs(page)
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
     base = "color_result.png" if color_enabled else "original.png"
-    with Image.open(page / base) as source, Image.open(page / "ai_raw.png") as raw:
-        original = np.array(source.convert("RGB"))
-        restored = np.array(raw.convert("RGB"))
-    if original.shape != restored.shape or original.shape[:2] != score.shape:
-        raise ValueError("Invalid cached inference artifacts")
     model_name = _model_input_reference(page, meta, score.shape[1], score.shape[0])
-    model_input = (original if model_name == base else _read_rgb(page, model_name)) if model_name else None
-    evaluated = compose(original, restored, score, policy, model_input=model_input, diagnostics=True)
+    cache_hit = False
+    original = _read_rgb(page, base)
+    if policy.has_spatial:
+        evaluated, cache_hit = _full_evaluation(page, score, policy, base, model_name)
+    else:
+        restored = _read_rgb(page, "ai_raw.png")
+        model_input = (original if model_name == base else _read_rgb(page, model_name)) if model_name else None
+        evaluated = compose(original, restored, score, policy, model_input=model_input, diagnostics=True)
     result, mask = evaluated.image, evaluated.mask
     ai_mask = evaluated.diagnostics["ai_threshold_mask"]
     if color_enabled:
@@ -190,7 +261,7 @@ def export_cached(page, root, threshold, mode, *, policy=None):
             Image.fromarray(ai_mask).save(dest / "ai_mask.png")
         meta["recomposed_from"] = f"{page.parent.name}/{page.name}"
         meta["original_inference_seconds"] = meta.get("original_inference_seconds", meta.get("seconds"))
-        for name in P1_DIAGNOSTICS:
+        for name in COMPOSITION_DIAGNOSTICS:
             target = dest / f"{name}.png"
             if name in evaluated.diagnostics:
                 Image.fromarray(evaluated.diagnostics[name]).save(target)
@@ -199,11 +270,12 @@ def export_cached(page, root, threshold, mode, *, policy=None):
         meta["parameters"].update({"threshold": threshold, "mode": mode, "composition": asdict(policy)})
         if "pipeline_config" in meta:
             meta["pipeline_config"]["composition"] = asdict(policy)
-        meta["performance"] = {**(meta.get("performance") or {}), "quality_composition": evaluated.statistics}
+        meta["performance"] = {**(meta.get("performance") or {}), "quality_composition": evaluated.statistics,
+                               "composition_cache_hit": cache_hit}
         if "artifact_contract" in meta:
             contract = meta["artifact_contract"]
-            contract["artifacts"] = [item for item in contract["artifacts"] if item["id"] not in P1_DIAGNOSTICS]
-            contract["artifacts"].extend(REGISTRY[name].describe(name in evaluated.diagnostics) for name in P1_DIAGNOSTICS)
+            contract["artifacts"] = [item for item in contract["artifacts"] if item["id"] not in COMPOSITION_DIAGNOSTICS]
+            contract["artifacts"].extend(REGISTRY[name].describe(name in evaluated.diagnostics) for name in COMPOSITION_DIAGNOSTICS)
         meta.update({"page": dest.name, "seconds": round(time.perf_counter() - started, 6),
                      "recomposed_without_inference": True, "mask_pixels": int(np.count_nonzero(mask)),
                      "changed_pixels": int(np.count_nonzero(changed))})

@@ -13,6 +13,8 @@ from .pipeline_config import CompositionConfig
 P1_MASKS = ("ai_threshold_mask", "ai_replacement_mask", "ai_hard_erase_mask",
             "ai_expanded_mask", "actual_erased_mask", "added_ink_mask")
 P1_DIAGNOSTICS = (*P1_MASKS, "composed_inference")
+P2_DIAGNOSTICS = ("residual_cleanup_mask", "noise_cleanup_mask")
+COMPOSITION_DIAGNOSTICS = (*P1_DIAGNOSTICS, *P2_DIAGNOSTICS)
 
 
 @dataclass
@@ -65,9 +67,16 @@ def compose(base, restored, score, policy=CompositionConfig(), *, model_input=No
     start = perf_counter()
     low = score >= np.float32(policy.threshold)
     radius = policy.effective_radius
+    connected_distance = policy.effective_connected_distance
+    needs_input_ink = ((connected_distance and policy.connected_restrict_near_original_ink)
+                       or policy.residual_enabled
+                       or (policy.noise_enabled and policy.noise_require_near_ai_erased))
+    if needs_input_ink and model_input is None:
+        raise ValueError("Actual model input is required for P2 ink evidence")
+    input_ink = ink_mask(model_input) if needs_input_ink else None
     # FULL and the ordinary MASKED path do not need any additional masks
     # when the worker or a cropped non-spatial preview requests only pixels.
-    if not diagnostics and not radius and mode in ("full", "masked"):
+    if not diagnostics and not policy.has_spatial and mode in ("full", "masked"):
         if mode == "full":
             result = restored
         else:
@@ -80,14 +89,19 @@ def compose(base, restored, score, policy=CompositionConfig(), *, model_input=No
             np.zeros_like(low))
     replacement = (low & ~hard) if mode in ("masked", "hybrid") else np.zeros_like(low)
     expanded = None
-    if radius:
-        import cv2
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-        def dilate(mask):
-            check_cancel()
-            result = cv2.dilate(mask.astype(np.uint8), kernel).astype(bool)
-            check_cancel()
-            return result
+    if policy.has_expansion:
+        if connected_distance:
+            from .spatial import connected_expansion
+            def dilate(mask):
+                return connected_expansion(mask, score, input_ink, policy, check_cancel)
+        else:
+            import cv2
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+            def dilate(mask):
+                check_cancel()
+                result = cv2.dilate(mask.astype(np.uint8), kernel).astype(bool)
+                check_cancel()
+                return result
         expanded = np.zeros_like(low)
         if mode == "masked" or (mode == "hybrid" and policy.expansion_target != "hard_erase_only"):
             replacement = dilate(low)
@@ -108,10 +122,43 @@ def compose(base, restored, score, policy=CompositionConfig(), *, model_input=No
     mask = (low if mode == "full" else replacement | hard).astype(np.uint8) * 255
     composition_ms = (perf_counter() - start) * 1000
     check_cancel()
+    residual = noise = None
+    near_ms = residual_ms = noise_ms = 0.0
+    if policy.residual_enabled or policy.noise_enabled:
+        from .spatial import ai_erased_neighborhood, clean_components
+        if mode == "full":
+            result = restored.copy()
+        near_distance = max(policy.residual_max_neighbor_distance if policy.residual_enabled else 0,
+                            policy.noise_max_neighbor_distance if policy.noise_enabled and policy.noise_require_near_ai_erased else 0)
+        near = None
+        if near_distance:
+            start = perf_counter()
+            near = ai_erased_neighborhood(input_ink, ink_mask(restored), near_distance, check_cancel)
+            near_ms = (perf_counter() - start) * 1000
+        if policy.residual_enabled:
+            start = perf_counter()
+            residual = (clean_components(ink_mask(result), score, policy.residual_max_component_area,
+                                         near, policy.residual_max_neighbor_distance,
+                                         policy.residual_min_candidate_score, policy.residual_min_score_pixel_ratio,
+                                         True, check_cancel) if near is not None else np.zeros_like(low))
+            result[residual] = 255
+            mask[residual] = 255
+            residual_ms = (perf_counter() - start) * 1000
+        if policy.noise_enabled:
+            start = perf_counter()
+            noise = (clean_components(ink_mask(result), score, policy.noise_max_area,
+                                      near if policy.noise_require_near_ai_erased else None,
+                                      policy.noise_max_neighbor_distance, 0, policy.noise_min_score_evidence,
+                                      False, check_cancel)
+                     if not policy.noise_require_near_ai_erased or near is not None else np.zeros_like(low))
+            result[noise] = 255
+            mask[noise] = 255
+            noise_ms = (perf_counter() - start) * 1000
+    check_cancel()
     if not diagnostics:
         return CompositionResult(result, mask, {}, {})
     start = perf_counter()
-    before = ink_mask(base if model_input is None else model_input)
+    before = input_ink if input_ink is not None else ink_mask(base if model_input is None else model_input)
     after = ink_mask(result)
     erased, added = before & ~after, ~before & after
     masks = {"ai_threshold_mask": low, "actual_erased_mask": erased, "added_ink_mask": added}
@@ -121,16 +168,22 @@ def compose(base, restored, score, policy=CompositionConfig(), *, model_input=No
         masks["ai_hard_erase_mask"] = hard
     if expanded is not None:
         masks["ai_expanded_mask"] = expanded
+    if residual is not None:
+        masks["residual_cleanup_mask"] = residual
+    if noise is not None:
+        masks["noise_cleanup_mask"] = noise
     count = lambda m: int(np.count_nonzero(m))
-    stats = {"algorithm": "android-p1-v2", "original_ink_pixels": count(before),
+    stats = {"algorithm": "android-p2" if connected_distance or residual is not None or noise is not None else "android-p1-v2", "original_ink_pixels": count(before),
              "remaining_ink_pixels": count(after), "actual_erased_ink_pixels": count(erased),
              "added_ink_pixels": count(added), "mask_pixels": {k: count(v) for k, v in masks.items()},
-             "effective_dilation_radius": radius, "expansion_ms": expansion_ms,
+             "effective_dilation_radius": radius, "effective_connected_distance": connected_distance,
+             "expansion_ms": expansion_ms, "cleanup_neighborhood_ms": near_ms,
+             "residual_cleanup_ms": residual_ms, "noise_cleanup_ms": noise_ms,
              "composition_ms": composition_ms,
              "ink_reference": "model_input" if model_input is not None else "legacy_base_unverified_model_input",
              "composition_base": policy.base, "requested_policy": asdict(policy),
              "effective_expansion_target": (policy.expansion_target if mode == "hybrid" else
-                 "replacement_only" if mode == "masked" else "hard_erase_only") if radius else None}
+                 "replacement_only" if mode == "masked" else "hard_erase_only") if policy.has_expansion else None}
     images = {name: value.astype(np.uint8) * 255 for name, value in masks.items()}
     images["composed_inference"] = result
     stats["statistics_ms"] = (perf_counter() - start) * 1000

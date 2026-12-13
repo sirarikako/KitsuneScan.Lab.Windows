@@ -57,3 +57,5 @@ Gradio 仅监听本地回环地址，按页串行处理，失败页记录错误�
 See ANDROID_PARITY.md. The host can pass an explicit CompositionConfig to StraidrEngine and cached composition; the worker CLI remains backward compatible and does not require OpenCV for its ordinary FULL/MASKED output. The existing workspace controls have not yet been expanded to expose all new options. Spatial previews evaluate the full inference grid before cropping. Initial and cached export record P1 diagnostics and ink counts, not accuracy or print-protection rates.
 
 The advanced P1 form is applied explicitly and scoped to the selected page or next batch. It exposes hard threshold, expansion mode/radius/target and model-input base. Low threshold is 0–1 in 0.05 increments. Invalid HYBRID threshold pairs are rejected. Initial diagnostics remain separately labeled from the current composition mask. Current page options are not persisted as future batch defaults.
+
+W2 backend: spatial evaluations use the full inference grid and raw AI evidence. Reuse immutable evaluations keyed by artifact identity and composition config for viewport, diagnostic and export; cache bounded to 512 MiB.
