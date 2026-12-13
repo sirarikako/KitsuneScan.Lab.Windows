@@ -126,11 +126,12 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
                                   scale_window=inference_scale_window, halo_override=int(halo_override) or None,
                                   mirror=mirror, padding=padding)
             plan = plan_inference(image.shape[1], image.shape[0], cfg)
-            status = f"BASE {plan.base_width}×{plan.base_height} → INFERENCE {plan.width}×{plan.height} · 主机图像内存估算 {plan.estimated_peak_bytes / 1024**2:.1f} MiB（不含模型）"
             paper = paper_config(paper_values) if paper_values else PaperConfig()
+            estimated_peak_host_bytes = plan.estimated_peak_bytes + (50*plan.base_width*plan.base_height if paper.border.enabled else 0)
+            status = f"BASE {plan.base_width}×{plan.base_height} → INFERENCE {plan.width}×{plan.height} · 主机图像内存估算 {estimated_peak_host_bytes / 1024**2:.1f} MiB（不含模型）"
             if paper.mode != "legacy" and len(effective_methods(methods))>1:
                 raise ValueError("Android 纸张模式覆盖旧模型输入算法；多算法对比请选择历史模式")
-            if paper.border.enabled and plan.estimated_peak_bytes + 50*plan.base_width*plan.base_height > MAX_ESTIMATED_BYTES:
+            if estimated_peak_host_bytes > MAX_ESTIMATED_BYTES:
                 raise ValueError("边缘诊断与推理的估算主机内存超过6 GiB，请降低尺寸")
             image, actual_method, report, edge_images = prepare_document(image, paper, effective_methods(methods)[0])
             for name, array in edge_images.items():

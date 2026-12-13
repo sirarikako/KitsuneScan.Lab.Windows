@@ -155,7 +155,8 @@ class StraidrEngine:
         plan = plan_inference(image.shape[1], image.shape[0], config)
         python = self.python()
         original_base = image
-        if self.paper.border.enabled and plan.estimated_peak_bytes + 50*plan.base_width*plan.base_height > MAX_ESTIMATED_BYTES:
+        estimated_peak_host_bytes = plan.estimated_peak_bytes + (50*plan.base_width*plan.base_height if self.paper.border.enabled else 0)
+        if estimated_peak_host_bytes > MAX_ESTIMATED_BYTES:
             raise ValueError("边缘诊断与推理的估算主机内存超过6 GiB，请降低尺寸")
         paper_started = time.perf_counter()
         prepared, actual_method, paper_report, border_diagnostics = prepare_document(image, self.paper, self.preprocessing, lambda: check_cancel(cancel))
@@ -242,7 +243,7 @@ class StraidrEngine:
             mask = resize_mask(combined, plan.base_width, plan.base_height)
             performance.update({"scale_seconds": scale_seconds,
                                 "restore_seconds": time.perf_counter() - restore_started,
-                                "effective_window": window, "estimated_peak_host_bytes": plan.estimated_peak_bytes,
+                                "effective_window": window, "estimated_peak_host_bytes": estimated_peak_host_bytes,
                                 "base_width": plan.base_width, "base_height": plan.base_height,
                                 "inference_width": plan.width, "inference_height": plan.height})
             return ErasureResult(result, mask, performance, diagnostics)
