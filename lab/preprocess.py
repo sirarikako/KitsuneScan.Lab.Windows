@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-METHODS = ("none", "normalize", "gray", "clahe", "otsu", "adaptive", "sauvola")
+from .pipeline_config import METHODS, ModelInputConfig
 
 
 def resize_for_processing(image, max_edge=0):
@@ -30,8 +30,7 @@ def normalize_illumination(image):
 
 
 def preprocess(image, method="none", window=51, offset=10, k=0.2):
-    if method not in METHODS or not 11 <= window <= 151 or window % 2 == 0 or not 0 <= offset <= 30 or not 0 <= k <= 0.5:
-        raise ValueError("Invalid preprocessing options")
+    ModelInputConfig(method, window, offset, k)
     if method == "none":
         return image
     if method == "normalize":

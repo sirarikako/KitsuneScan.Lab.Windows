@@ -210,7 +210,7 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
             engine = StraidrEngine(float(threshold), mode, int(tile), name=engine_name, device=device, threads=int(threads), preset=preset,
                                    preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color)
             engine.python()
-            pairs = [(path, replace(engine, preprocessing=method)) for path in paths for method in chosen]
+            pairs = [(path, engine.with_preprocessing(method)) for path in paths for method in chosen]
             paths = [path for path, _ in pairs]
             comparison_engines = [candidate for _, candidate in pairs]
         elif engine_name == "opencv":

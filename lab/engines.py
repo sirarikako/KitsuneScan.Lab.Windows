@@ -4,6 +4,8 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from .pipeline_config import ColorPreeraseConfig
+
 
 @dataclass(frozen=True)
 class ErasureResult:
@@ -33,12 +35,7 @@ class ColorEngine:
     method: str = "combined"
 
     def __post_init__(self):
-        if not set(self.colors) <= {"red", "blue"}:
-            raise ValueError("Unsupported color")
-        if self.method not in ("hsv", "rgb", "lab", "local", "combined"):
-            raise ValueError("Invalid color detection method")
-        if not 0 <= self.strength <= 100 or not 0 <= self.dilation <= 3:
-            raise ValueError("Invalid strength or dilation")
+        ColorPreeraseConfig(self.colors, self.strength, self.dilation, self.method)
 
     def detect(self, image: np.ndarray) -> np.ndarray:
         validate_image(image)
