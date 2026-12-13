@@ -59,3 +59,5 @@ See ANDROID_PARITY.md. The host can pass an explicit CompositionConfig to Straid
 The advanced P1 form is applied explicitly and scoped to the selected page or next batch. It exposes hard threshold, expansion mode/radius/target and model-input base. Low threshold is 0–1 in 0.05 increments. Invalid HYBRID threshold pairs are rejected. Initial diagnostics remain separately labeled from the current composition mask. Current page options are not persisted as future batch defaults.
 
 W2 backend: spatial evaluations use the full inference grid and raw AI evidence. Reuse immutable evaluations keyed by artifact identity and composition config for viewport, diagnostic and export; cache bounded to 512 MiB.
+
+W2 UI: connected expansion, residual and noise parameter groups independently expose their controls when active. Explicit Apply updates the current scope, not inference. P1/P2 diagnostic selection uses the current composition while historical diagnostic files remain unchanged.

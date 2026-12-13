@@ -11,7 +11,14 @@ from .preprocess import METHODS
 from .pipeline_config import CompositionConfig
 
 ADVANCED_DEFAULTS = {"hard_erase_threshold": 0.8, "expansion_mode": "none",
-                     "dilation_radius": 0, "expansion_target": "replacement_only", "base": "legacy"}
+                     "dilation_radius": 0, "expansion_target": "replacement_only", "base": "legacy",
+                     "connected_seed_threshold": .8, "connected_candidate_threshold": .1,
+                     "connected_max_distance": 4, "connected_restrict_near_original_ink": True,
+                     "residual_enabled": False, "residual_min_candidate_score": .15,
+                     "residual_max_neighbor_distance": 2, "residual_max_component_area": 400,
+                     "residual_min_score_pixel_ratio": .35,
+                     "noise_enabled": False, "noise_max_area": 16, "noise_min_score_evidence": .15,
+                     "noise_require_near_ai_erased": True, "noise_max_neighbor_distance": 4}
 
 
 def advanced_value(value):
@@ -51,7 +58,7 @@ _CHOICES = {
     "kind": ("mask", "changed", "score", "ai_raw", "model_input",
              "color_mask", "color_result", "ai_mask", "api_input",
              "ai_threshold_mask", "ai_replacement_mask", "ai_hard_erase_mask", "ai_expanded_mask",
-             "actual_erased_mask", "added_ink_mask", "composed_inference"),
+             "actual_erased_mask", "added_ink_mask", "composed_inference", "residual_cleanup_mask", "noise_cleanup_mask"),
 }
 _RANGES = {
     "strength": (0, 100, 1), "dilation": (0, 3, 1),

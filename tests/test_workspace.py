@@ -342,3 +342,25 @@ def test_p1_advanced_scope_and_persistence(tmp_path, monkeypatch):
                                  .1, "morphological", 2, "both", "model_input", *view)
     assert invalid[:8] == (gr.skip(),) * 8
     assert store.load()["batch_advanced"] == batch[1]
+
+
+def test_p2_advanced_current_page_and_next_batch(tmp_path, monkeypatch):
+    from lab.preferences import LabPreferences, ADVANCED_DEFAULTS
+    store = LabPreferences(tmp_path / "prefs.json")
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001"],
+             "policies": {"page-001": (.5, "full")}}
+    monkeypatch.setattr(app, "workspace_render", lambda *args: (None,) * 6)
+    form = (.8, "none", 0, "replacement_only", "legacy")
+    extra = {"residual_enabled": True, "residual_max_component_area": 123,
+             "noise_enabled": True, "noise_max_area": 10}
+    view = ("original", 50, 50, 1, "mask")
+    selection = app.page_key(state, "page-001")
+    result = app.apply_advanced(store, state, selection, app.scope_key(state,"page-001"),
+                                .5,"full",ADVANCED_DEFAULTS,*form,*view,extra=extra)
+    p = app.page_composition(result[0],"page-001")
+    assert p.residual_enabled and p.noise_enabled and p.residual_max_component_area == 123
+    assert store.load()["batch_advanced"] == ADVANCED_DEFAULTS
+    result = app.apply_advanced(store,state,app.BATCH_SCOPE,app.scope_key(state,app.BATCH_SCOPE),
+                                .5,"full",ADVANCED_DEFAULTS,*form,*view,extra=extra)
+    assert result[0] == state
+    assert store.load()["batch_advanced"]["noise_max_area"] == 10

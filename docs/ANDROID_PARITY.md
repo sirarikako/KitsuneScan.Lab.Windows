@@ -48,3 +48,5 @@ CompositionConfig now owns the P1 controls. The same compose() function is used 
 W1 UI checkpoint: the four output modes and advanced form are exposed. Advanced parameters apply to the selected page or next-batch scope, using the existing scope token. The next-batch options persist locally and are never written by a current-page edit. The original diagnosis viewer now includes P1 artifacts. W1 remains IN_PROGRESS pending CI and independent cross-platform verification.
 
 W1 stage CI 49089870206 completed with all five jobs successful at 0a84be1d. W2 backend checkpoint: constrained 8-neighbor frontiers, Chebyshev raw-AI-erased neighborhood, component area and ratio/mean evidence, residual before noise, immutable full-grid cache bounded to 512 MiB. W2 UI/persistence and stage CI pending; no independent Android runtime comparison yet.
+
+W2 UI checkpoint: all connected/residual/noise parameters exposed in the scoped advanced form and included in next-batch persistence. W1/W2 diagnostic previews follow the current policy; unavailable stages show no raster. W2 remains IN_PROGRESS pending stage CI and independent Android execution.

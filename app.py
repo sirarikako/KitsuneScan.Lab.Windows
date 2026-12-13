@@ -21,7 +21,9 @@ from lab.preprocess import preprocess, resize_for_processing, METHODS
 from lab.recompose import preview_cached, export_cached
 from lab.preferences import LabPreferences, DEFAULTS, ADVANCED_DEFAULTS, valid_value
 from lab.pipeline_config import CompositionConfig
-from lab.postprocess import P1_DIAGNOSTICS
+from lab.postprocess import COMPOSITION_DIAGNOSTICS
+
+ADVANCED_CONTROL_COUNT = len(ADVANCED_DEFAULTS) + 1
 from lab.run_progress import RunProgress, progress_html, duration
 
 ROOT = Path(__file__).resolve().parent / "results"
@@ -284,11 +286,30 @@ def page_composition(state, selected, batch_threshold=None, batch_mode=None, bat
 def advanced_controls(policy, editable):
     values = asdict(policy or CompositionConfig())
     spatial = editable and values["mode"] != "full"
-    return (gr.update(value=values["hard_erase_threshold"], interactive=editable and values["mode"] == "hybrid"),
-            gr.update(value=values["expansion_mode"], interactive=spatial),
-            gr.update(value=values["dilation_radius"], interactive=spatial),
-            gr.update(value=values["expansion_target"], interactive=spatial and values["mode"] == "hybrid"),
-            gr.update(value=values["base"], interactive=editable),
+    connected = spatial and values["expansion_mode"] == "hysteresis_connected"
+    residual = editable and values["residual_enabled"]
+    noise = editable and values["noise_enabled"]
+    def active(name):
+        if name == "hard_erase_threshold":
+            return editable and values["mode"] == "hybrid"
+        if name == "expansion_mode":
+            return spatial
+        if name == "dilation_radius":
+            return spatial and values["expansion_mode"] == "morphological"
+        if name == "expansion_target":
+            return spatial and values["mode"] == "hybrid" and values["expansion_mode"] != "none"
+        if name.startswith("connected_"):
+            return connected
+        if name == "residual_enabled" or name == "noise_enabled" or name == "base":
+            return editable
+        if name.startswith("residual_"):
+            return residual
+        if name == "noise_max_neighbor_distance":
+            return noise and values["noise_require_near_ai_erased"]
+        if name.startswith("noise_"):
+            return noise
+        return editable
+    return (*[gr.update(value=values[key], interactive=active(key)) for key in ADVANCED_DEFAULTS],
             gr.update(interactive=editable))
 
 
@@ -315,13 +336,19 @@ def workspace_render(state, selected, reference, x, y, zoom, kind):
 
     policy = workspace_policy(state, selected)
     current_mask = None
+    live_diagnostic = None
     notice = ""
     if policy is not None:
         original = read(reference)
         if original is None:
             original = read("original")
             notice = "所选基准未生成，当前显示处理前原图。"
-        if selected in state.get("advanced_policies", {}):
+        if kind in COMPOSITION_DIAGNOSTICS:
+            result, current_mask, live_diagnostic = preview_cached(path, policy[0], policy[1], x, y, zoom,
+                                                                    policy=page_composition(state, selected), diagnostic=kind)
+            if live_diagnostic is None:
+                notice += " 当前参数未启用该诊断。"
+        elif selected in state.get("advanced_policies", {}):
             result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom,
                                                   policy=page_composition(state, selected))
         else:
@@ -330,7 +357,7 @@ def workspace_render(state, selected, reference, x, y, zoom, kind):
         original, result = read("original"), read("result")
         if reference != "original":
             notice = "当前引擎没有本地 AI 模型输入，显示处理前原图。"
-    diagnostic = read(kind)
+    diagnostic = live_diagnostic if policy is not None and kind in COMPOSITION_DIAGNOSTICS else read(kind)
     pair, mismatch = comparison_pair(original, result)
     if policy is None:
         meta = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
@@ -409,7 +436,7 @@ def skipped(count):
 def workspace_select_ui(state, selection, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced=None):
     selected = decode_page(state, selection)
     if selected is None:
-        return skipped(12 if batch_advanced is None else 18)
+        return skipped(12 if batch_advanced is None else 12 + ADVANCED_CONTROL_COUNT)
     outputs = workspace_select(state, selected, batch_threshold, batch_mode, reference, x, y, zoom, kind)
     if batch_advanced is not None:
         policy = page_composition(state, selected, batch_threshold, batch_mode, batch_advanced)
@@ -591,7 +618,7 @@ WORKSPACE_CSS = """
 
 
 def apply_advanced(store, state, selection, recalled, batch_threshold, batch_mode,
-                   batch_advanced, hard, expansion, radius, target, base, reference, x, y, zoom, kind):
+                   batch_advanced, hard, expansion, radius, target, base, reference, x, y, zoom, kind, extra=None):
     """Validate and apply one complete advanced form to its original scope."""
     if not scope_matches(state, selection, recalled):
         return skipped(9)
@@ -602,8 +629,16 @@ def apply_advanced(store, state, selection, recalled, batch_threshold, batch_mod
     try:
         if type(radius) not in (int, float) or not math.isfinite(radius) or int(radius) != radius:
             raise ValueError("扩张半径必须是整数")
+        extra = dict(extra or {})
+        for key in ("connected_max_distance", "residual_max_neighbor_distance", "residual_max_component_area",
+                    "noise_max_area", "noise_max_neighbor_distance"):
+            if key in extra:
+                value = extra[key]
+                if type(value) not in (int, float) or not math.isfinite(value) or int(value) != value:
+                    raise ValueError(f"{key} 必须是整数")
+                extra[key] = int(value)
         candidate = replace(current, hard_erase_threshold=hard, expansion_mode=expansion,
-                            dilation_radius=int(radius), expansion_target=target, base=base)
+                            dilation_radius=int(radius), expansion_target=target, base=base, **extra)
         advanced = {k: v for k, v in asdict(candidate).items() if k in ADVANCED_DEFAULTS}
         if selected == BATCH_SCOPE:
             return (state, advanced, *skipped(6), persist_preference(store, "batch_advanced", advanced))
@@ -780,7 +815,7 @@ def build_app(preferences_path=None):
                         advanced = defaults["batch_advanced"]
                         hard = gr.Number(value=advanced["hard_erase_threshold"], minimum=0, maximum=1,
                                          label="强制擦白高阈值（HYBRID）", interactive=defaults["batch_mode"] == "hybrid")
-                        expansion = gr.Radio([("无", "none"), ("椭圆核扩张", "morphological")],
+                        expansion = gr.Radio([("无", "none"), ("椭圆核扩张", "morphological"), ("连通迟滞扩张", "hysteresis_connected")],
                                              value=advanced["expansion_mode"], label="AI 掩膜扩张",
                                              interactive=defaults["batch_mode"] != "full")
                         radius = gr.Number(value=advanced["dilation_radius"], precision=0, minimum=0, maximum=8,
@@ -790,8 +825,29 @@ def build_app(preferences_path=None):
                                           interactive=defaults["batch_mode"] == "hybrid")
                         base = gr.Radio([("Windows 历史底图", "legacy"), ("实际模型输入（Android 等价底图）", "model_input")],
                                         value=advanced["base"], label="合成底图")
+                        p2_fields = {}
+                        def number(key, label, low, high, integer=False):
+                            return gr.Number(value=advanced[key], minimum=low, maximum=high,
+                                             precision=0 if integer else None, label=label)
+                        with gr.Accordion("P2 连通扩张", open=False):
+                            p2_fields["connected_seed_threshold"] = number("connected_seed_threshold", "种子阈值", 0, 1)
+                            p2_fields["connected_candidate_threshold"] = number("connected_candidate_threshold", "候选阈值", 0, 1)
+                            p2_fields["connected_max_distance"] = number("connected_max_distance", "最大路径距离（推理像素）", 1, 12, True)
+                            p2_fields["connected_restrict_near_original_ink"] = gr.Checkbox(value=advanced["connected_restrict_near_original_ink"], label="限制于原始模型输入墨迹邻域")
+                        with gr.Accordion("P2 残留笔画清理", open=False):
+                            p2_fields["residual_enabled"] = gr.Checkbox(value=advanced["residual_enabled"], label="启用残留清理")
+                            p2_fields["residual_min_candidate_score"] = number("residual_min_candidate_score", "残留候选分数", 0, 1)
+                            p2_fields["residual_max_neighbor_distance"] = number("residual_max_neighbor_distance", "AI 擦除邻域距离", 1, 12, True)
+                            p2_fields["residual_max_component_area"] = number("residual_max_component_area", "残留最大连通域面积", 1, 5000, True)
+                            p2_fields["residual_min_score_pixel_ratio"] = number("residual_min_score_pixel_ratio", "最小候选分数像素比例", 0, 1)
+                        with gr.Accordion("P2 孤立噪点清理", open=False):
+                            p2_fields["noise_enabled"] = gr.Checkbox(value=advanced["noise_enabled"], label="启用噪点清理")
+                            p2_fields["noise_max_area"] = number("noise_max_area", "噪点最大面积", 1, 200, True)
+                            p2_fields["noise_min_score_evidence"] = number("noise_min_score_evidence", "最小平均分数证据", 0, 1)
+                            p2_fields["noise_require_near_ai_erased"] = gr.Checkbox(value=advanced["noise_require_near_ai_erased"], label="必须邻近 AI 原始擦除")
+                            p2_fields["noise_max_neighbor_distance"] = number("noise_max_neighbor_distance", "噪点邻域距离", 1, 12, True)
                         advanced_apply = gr.Button("应用高级参数")
-                        gr.Markdown("先选择输出模式；高级参数点击应用后生效。FULL 忽略底图和扩张，单一修复/擦白模式忽略扩张目标。")
+                        gr.Markdown("先选择输出模式；高级参数点击应用后生效。FULL 忽略底图和扩张，但可独立执行 P2 残留/噪点清理；单一修复/擦白模式忽略扩张目标。")
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
@@ -800,9 +856,10 @@ def build_app(preferences_path=None):
                                      ("P1 阈值掩膜", "ai_threshold_mask"), ("有效修复掩膜", "ai_replacement_mask"),
                                      ("有效擦白掩膜", "ai_hard_erase_mask"), ("扩张掩膜", "ai_expanded_mask"),
                                      ("实际擦除墨迹", "actual_erased_mask"), ("新增墨迹", "added_ink_mask"),
-                                     ("初始推理网格合成", "composed_inference")], value=defaults["kind"], label="初始运行诊断图（不随重合成改变）")
+                                     ("当前推理网格合成", "composed_inference"), ("当前残留清理掩膜", "residual_cleanup_mask"),
+                                     ("当前噪点清理掩膜", "noise_cleanup_mask")], value=defaults["kind"], label="运行诊断（P1/P2 随当前合成改变，其余为初始结果）")
                     with gr.Row():
-                        mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
+                        mask = gr.Image(label="所选诊断图", interactive=False, format="png")
                         current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
             with gr.Tab("预处理预览"):
                 preview_btn = gr.Button("刷新预览（无需 AI）")
@@ -898,7 +955,7 @@ def build_app(preferences_path=None):
             control.release(preview_stages, inputs, outputs, queue=False)
         comparison_mode.change(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
                               comparison_mode, [side_views, wipe], concurrency_id="workspace", show_progress="hidden")
-        advanced_outputs = [hard, expansion, radius, target, base, advanced_apply]
+        advanced_outputs = [hard, expansion, radius, target, base, *p2_fields.values(), advanced_apply]
         workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced]
         workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip, *advanced_outputs, recalled_scope]
         # Heavy inference produces pending data; only the serial workspace queue publishes a new batch.
@@ -920,7 +977,7 @@ def build_app(preferences_path=None):
             state_value, selection, recalled, low, output_mode, value, *rest = args
             options = rest[-1]
             if not scope_matches(state_value, selection, recalled):
-                return (*output, *skipped(8))
+                return (*output, *skipped(2 + ADVANCED_CONTROL_COUNT))
             selected = decode_page(state_value, selection)
             if isinstance(output[0], dict) and "__type__" not in output[0]:
                 state_value = output[0]
@@ -930,7 +987,7 @@ def build_app(preferences_path=None):
                 output_mode = output[2]
             policy = page_composition(state_value, selected, low, output_mode, options)
             if policy is None:
-                return (*output, *skipped(8))
+                return (*output, *skipped(2 + ADVANCED_CONTROL_COUNT))
             return (*output, gr.update(value=policy.mode), gr.update(value=policy.threshold),
                     *advanced_controls(policy, True))
 
@@ -945,9 +1002,31 @@ def build_app(preferences_path=None):
         threshold.release(persisted_threshold, [*policy_prefix, threshold, *view_inputs, batch_advanced],
                           [*policy_outputs, preference_notice, mode, threshold, *advanced_outputs], concurrency_id="workspace", trigger_mode="multiple")
         def apply_scoped_advanced(*args):
-            values = apply_advanced(store, *args)
+            standard, extra = args[:11], args[11:11 + len(p2_fields)]
+            views = args[11 + len(p2_fields):]
+            values = apply_advanced(store, *standard, *views, extra=dict(zip(p2_fields, extra)))
             return (*values, gr.skip() if isinstance(values[0], dict) and "__type__" in values[0] else None)
-        advanced_apply.click(apply_scoped_advanced, [*policy_prefix, batch_advanced, hard, expansion, radius, target, base, *view_inputs],
+
+        conditional = [radius, target, *[c for k, c in p2_fields.items()
+                       if k.startswith("connected_") or k.startswith("residual_") and k != "residual_enabled"
+                       or k.startswith("noise_") and k != "noise_enabled"]]
+        def draft_interactivity(state, selection, recalled, mode_value, exp, res, noise, require_near):
+            if not scope_matches(state, selection, recalled):
+                return skipped(len(conditional))
+            selected = decode_page(state, selection)
+            editable = selected == BATCH_SCOPE or workspace_policy(state, selected) is not None
+            spatial = editable and mode_value != "full"
+            return (gr.update(interactive=spatial and exp == "morphological"),
+                    gr.update(interactive=spatial and mode_value == "hybrid" and exp != "none"),
+                    *[gr.update(interactive=spatial and exp == "hysteresis_connected") for _ in range(4)],
+                    *[gr.update(interactive=editable and res) for _ in range(4)],
+                    *[gr.update(interactive=editable and noise) for _ in range(3)],
+                    gr.update(interactive=editable and noise and require_near))
+        for control in (expansion, p2_fields["residual_enabled"], p2_fields["noise_enabled"], p2_fields["noise_require_near_ai_erased"]):
+            control.input(draft_interactivity, [state, page, recalled_scope, mode, expansion, p2_fields["residual_enabled"],
+                                                p2_fields["noise_enabled"], p2_fields["noise_require_near_ai_erased"]],
+                          conditional, concurrency_id="workspace", trigger_mode="multiple")
+        advanced_apply.click(apply_scoped_advanced, [*policy_prefix, batch_advanced, hard, expansion, radius, target, base, *p2_fields.values(), *view_inputs],
                              [state, batch_advanced, original, result, mask, current_mask, wipe, comparison_notice, preference_notice, variant_zip],
                              concurrency_id="workspace", trigger_mode="multiple")
         variant_save.click(save_scoped, [state, page, recalled_scope], variant_zip, concurrency_id="workspace")
@@ -983,7 +1062,7 @@ def build_app(preferences_path=None):
         def pref_advanced(values, state, selection, recalled, x, y, zoom):
             selected = decode_page(state, selection)
             if not scope_matches(state, selection, recalled) or selected != BATCH_SCOPE:
-                return (values["batch_advanced"], *skipped(6))
+                return (values["batch_advanced"], *skipped(ADVANCED_CONTROL_COUNT))
             policy = page_composition(state, selected, values["batch_threshold"], values["batch_mode"], values["batch_advanced"])
             return (values["batch_advanced"], *advanced_controls(policy, True))
 
