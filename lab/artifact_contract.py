@@ -1,5 +1,6 @@
 """Versioned artifact semantics for the current processing grids."""
 from dataclasses import dataclass
+from pathlib import Path
 
 
 SCHEMA_VERSION = 1
@@ -73,30 +74,41 @@ DIAGNOSTIC_IMAGES = set(REGISTRY) - {"source_original", "original", "result"}
 MASK_IMAGES = {name for name in DIAGNOSTIC_IMAGES if REGISTRY[name].nearest}
 
 
-def artifact_metadata(page, source, base, output, cloud=False):
+def artifact_metadata(page, source, base, output, cloud=False, color_enabled=False):
+    page = Path(page)
+    local_ai = not cloud and (page / "score.npy").is_file()
     grids = {"SOURCE": source.to_dict(), "BASE": base.to_dict()}
     mappings = {"SOURCE_to_BASE": base.mapping_from(source)}
+    output_grid = "BASE"
     if cloud:
         grids["CLOUD_OUTPUT"] = output.to_dict()
         output_grid = "CLOUD_OUTPUT"
-    else:
+        if (page / "api_input.png").is_file():
+            from PIL import Image
+            with Image.open(page / "api_input.png") as image:
+                grids["CLOUD_INPUT"] = GridSize(*image.size).to_dict()
+    elif local_ai:
         grids["INFERENCE"] = base.to_dict()
         mappings["BASE_to_INFERENCE"] = base.mapping_from(base)
-        output_grid = "BASE"
+
     artifacts = []
     for name, item in REGISTRY.items():
-        available = (page / item.filename).is_file()
-        if not available and (cloud and item.grid == "INFERENCE" or not cloud and item.grid == "CLOUD_INPUT"):
+        grid = output_grid if name == "result" else item.grid
+        if grid not in grids:
             continue
-        artifacts.append(item.describe(available, output_grid if name == "result" else None))
-    if (page / "score.npy").is_file():
-        artifacts.append({"id": "score_f32", "filename": "score.npy", "stage": "inference",
-                          "grid": "INFERENCE", "data_type": "float32", "semantics": SCORE_SEMANTICS,
-                          "is_mask": False, "optional": True, "available": True})
-    # No fabricated cloud alignment: the API input may be encoded/resized separately.
-    if cloud and (page / "api_input.png").is_file():
-        from PIL import Image
-        with Image.open(page / "api_input.png") as image:
-            grids["CLOUD_INPUT"] = GridSize(*image.size).to_dict()
-    return {"schema_version": SCHEMA_VERSION, "grids": grids, "mappings": mappings,
-            "output_grid": output_grid, "artifacts": artifacts}
+        available = (page / item.filename).is_file()
+        artifacts.append(item.describe(available, grid))
+    result = {"schema_version": SCHEMA_VERSION, "grids": grids, "mappings": mappings,
+              "output_grid": output_grid, "artifacts": artifacts}
+    if local_ai:
+        artifacts.append({"id": "score_f32", "label": "原始手写分数", "filename": "score.npy",
+                          "stage": "inference", "grid": "INFERENCE", "data_type": "float32",
+                          "semantics": SCORE_SEMANTICS, "is_mask": False, "optional": False,
+                          "available": True, "interpolation": None})
+        base_file = "color_result.png" if color_enabled else "original.png"
+        result["composition_base"] = base_file
+        result["model_input"] = "model_input.png" if (page / "model_input.png").is_file() else base_file
+    # The source is recoverable from original.png only if no resizing occurred.
+    if source == base and not (page / "source_original.png").is_file():
+        result["source_original_alias"] = "original.png"
+    return result
