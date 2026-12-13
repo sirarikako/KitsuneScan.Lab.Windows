@@ -42,6 +42,9 @@ DEFAULTS = {
     "halo_override": 0, "mirror": "preset", "padding": "preset", "device": "auto",
     "threads": 0, "cloud_edges": False, "cloud_orient": False,
     "batch_mode": "full", "batch_threshold": 0.5, "batch_advanced": ADVANCED_DEFAULTS,
+    "paper_mode": "legacy", "android_color_guard": False,
+    "background_edge": 320, "closing_kernel": 17, "smoothing_kernel": 21, "sharpen": True,
+    "minimum_sigma": .8, "sigma_divisor": 1600, "amount": .7, "black_clip": .16, "white_clip": .91, "gamma": 1.65,
     "reference": "model_input", "comparison_mode": "side", "kind": "mask",
 }
 
@@ -50,6 +53,7 @@ _CHOICES = {
     "max_edge": (0, 2400, 1600, 1200),
     "color_method": ("combined", "hsv", "rgb", "lab", "local"),
     "methods": METHODS,
+    "paper_mode": ("legacy","none","auto","color_enhancement","gaussian_binary"),
     "tile": (256, 512, 768, 1024),
     "preset": ("fast", "upstream"), "stitch": ("blend", "crop", "android_blend", "float_blend"),
     "inference_scale": ("1", "1.5", "2", "2.5"), "inference_interpolation": ("bicubic", "lanczos4"),
@@ -61,13 +65,16 @@ _CHOICES = {
     "reference": ("model_input", "original", "ai_raw"),
     "comparison_mode": ("side", "wipe"),
     "kind": ("mask", "changed", "score", "ai_raw", "model_input",
-             "color_mask", "color_result", "ai_mask", "api_input", "inference_original", "combined_inference_mask",
+             "color_mask", "color_result", "ai_mask", "api_input", "inference_original", "combined_inference_mask", "paper_preprocessed", "paper_inference",
              "ai_threshold_mask", "ai_replacement_mask", "ai_hard_erase_mask", "ai_expanded_mask",
              "actual_erased_mask", "added_ink_mask", "composed_inference", "residual_cleanup_mask", "noise_cleanup_mask"),
 }
 _RANGES = {
     "strength": (0, 100, 1), "dilation": (0, 3, 1),
     "window": (11, 151, 2), "offset": (0, 30, 1),
+    "background_edge": (160,640,1), "closing_kernel": (3,41,2), "smoothing_kernel": (3,51,2),
+    "minimum_sigma": (.3,2,.01), "sigma_divisor": (800,3200,1), "amount": (0,1.5,.01),
+    "black_clip": (0,.4,.01), "white_clip": (.7,1,.01), "gamma": (.5,3,.01),
     "k": (0, 0.5, 0.05), "batch_threshold": (0, 1, 0.05),
 }
 _LISTS = {"colors": ("red", "blue"), "experiment_methods": METHODS}

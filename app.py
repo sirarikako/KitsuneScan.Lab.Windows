@@ -22,6 +22,17 @@ from lab.recompose import preview_cached, export_cached
 from lab.preferences import LabPreferences, DEFAULTS, ADVANCED_DEFAULTS, valid_value
 from lab.pipeline_config import CompositionConfig, InferenceConfig
 from lab.grid import plan_inference, resize_rgb, effective_window
+from lab.paper import PaperConfig, EnhancementConfig, prepare_paper
+
+PAPER_KEYS = ("paper_mode", "android_color_guard", *asdict(EnhancementConfig()).keys())
+
+def paper_config(values):
+    options = dict(zip(PAPER_KEYS[2:], values[2:]))
+    for key in ("background_edge","closing_kernel","smoothing_kernel","sigma_divisor"):
+        if int(options[key]) != options[key]:
+            raise ValueError("Expected integer "+key)
+        options[key] = int(options[key])
+    return PaperConfig(values[0], EnhancementConfig(**options), values[1])
 from lab.postprocess import COMPOSITION_DIAGNOSTICS
 
 ADVANCED_CONTROL_COUNT = len(ADVANCED_DEFAULTS) + 1
@@ -86,7 +97,7 @@ def effective_methods(methods):
 def preview_stages(files, max_edge, engine_name, use_color, colors, strength, dilation,
                    color_method, methods, window, offset, k, inference_scale='1',
                    inference_interpolation='bicubic', inference_scale_window=False,
-                   halo_override=0, mirror='preset', padding='preset', tile=512, preset='fast', stitch='blend'):
+                   halo_override=0, mirror='preset', padding='preset', tile=512, preset='fast', stitch='blend', *paper_values):
     if not files or engine_name == "baidu-v2":
         return None, None, [], ""
     try:
@@ -101,11 +112,21 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
                                   mirror=mirror, padding=padding)
             plan = plan_inference(image.shape[1], image.shape[0], cfg)
             status = f"BASE {plan.base_width}×{plan.base_height} → INFERENCE {plan.width}×{plan.height} · 主机图像内存估算 {plan.estimated_peak_bytes / 1024**2:.1f} MiB（不含模型）"
+            paper = paper_config(paper_values) if paper_values else PaperConfig()
+            if paper.mode != "legacy" and len(effective_methods(methods))>1:
+                raise ValueError("Android 纸张模式覆盖旧模型输入算法；多算法对比请选择历史模式")
+            image, actual_method, report = prepare_paper(image, paper, effective_methods(methods)[0])
+            if report is not None:
+                analysis = report["analysis"]
+                status += " · " + analysis["state"] + " / " + report["actual"] + " · " + ", ".join(analysis["reasons"])
+                methods = actual_method
             image = resize_rgb(image, plan.width, plan.height, cfg.interpolation)
             adjusted_window = effective_window(int(window), cfg.scale, cfg.scale_window)
         if engine_name == "opencv" or use_color:
             color = make_color_engine(colors, strength, dilation, color_method)
             detected = color.detect(image)
+            if engine_name != "opencv" and paper_values and paper.android_color_guard and int(np.count_nonzero(detected))*5 > detected.size*2:
+                raise ValueError("彩笔掩膜覆盖超过40%")
             count = int(np.count_nonzero(detected))
             color_mask = Image.fromarray(detected)
             color_mask.thumbnail((1600, 1600), Image.Resampling.NEAREST)
@@ -207,7 +228,7 @@ def progress_reporter(progress, notify=None):
     return report
 
 
-def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None, composition=None, inference_options=None):
+def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None, composition=None, inference_options=None, paper=None):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
@@ -221,11 +242,13 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
         paths = [Path(f) for f in files]
         if engine_name in ("straidr", "strnet2"):
             chosen = effective_methods(methods)
+            if paper is not None and paper.mode != "legacy" and len(chosen)>1:
+                raise ValueError("Android 纸张模式覆盖旧模型输入算法；多算法对比请选择历史模式")
             if len(paths) * len(chosen) > 20:
                 raise ValueError("图片数 × 预处理方案数不能超过20")
             color = make_color_engine(colors, strength, dilation, color_method) if use_color else None
             engine = StraidrEngine(float(threshold), mode, int(tile), name=engine_name, device=device, threads=int(threads), preset=preset,
-                                   preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color, composition=composition, **(inference_options or {}))
+                                   preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color, composition=composition, paper=paper or PaperConfig(), **(inference_options or {}))
             engine.python()
             pairs = [(path, engine.with_preprocessing(method)) for path in paths for method in chosen]
             paths = [path for path, _ in pairs]
@@ -773,7 +796,23 @@ def build_app(preferences_path=None):
             with gr.Accordion("03 图像预处理", open=True, visible=defaults["engine_name"] != "baidu-v2") as preprocess_group:
                 with gr.Column(visible=defaults["engine_name"] in ("straidr", "strnet2")) as pipeline_settings:
                     use_color = gr.Checkbox(value=defaults["use_color"], label="AI 前先使用 OpenCV 擦除红蓝笔（可选）")
-                    gr.Markdown("开启：彩笔擦除 → 文档预处理 → AI。关闭：文档预处理 → AI。")
+                    gr.Markdown("历史模式保留原流程；Android 纸张模式在缩放前分析/增强，随后彩笔擦除、可选高斯二值化。")
+                    with gr.Accordion("Android 纸张预处理", open=False):
+                        paper_fields = [
+                            gr.Radio([("Windows 历史模式","legacy"),("自动判断","auto"),("不处理","none"),("保色白底","color_enhancement"),("高斯二值化","gaussian_binary")],value=defaults["paper_mode"],label="纸张模式"),
+                            gr.Checkbox(value=defaults["android_color_guard"],label="Android 彩笔安全限制（所有方法最多40%）")]
+                        gr.Markdown("非历史模式覆盖下方旧模型输入算法。高斯模式使用共享窗口、偏移；自动判断不确定时跳过增强。")
+                        for key,lo,hi,step,label in (
+                            ("background_edge",160,640,1,"背景估计最长边"),
+                            ("closing_kernel",3,41,2,"闭运算核"),
+                            ("smoothing_kernel",3,51,2,"背景平滑核")):
+                            paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label))
+                        paper_fields.append(gr.Checkbox(value=defaults["sharpen"],label="锐化"))
+                        for key,lo,hi,step,label in (
+                            ("minimum_sigma",.3,2,.01,"最小 sigma"),("sigma_divisor",800,3200,1,"sigma 分母"),
+                            ("amount",0,1.5,.01,"锐化量"),("black_clip",0,.4,.01,"黑点"),
+                            ("white_clip",.7,1,.01,"白点"),("gamma",.5,3,.01,"Gamma")):
+                            paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label))
                 with gr.Column(visible=defaults["engine_name"] == "opencv" or (defaults["engine_name"] in ("straidr", "strnet2") and defaults["use_color"])) as color_settings:
                     with gr.Row():
                         colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=defaults["colors"], label="擦除颜色")
@@ -785,8 +824,8 @@ def build_app(preferences_path=None):
                     methods = gr.Dropdown(PREPROCESS_CHOICES, value=defaults["methods"], label="普通处理的预处理算法")
                     gr.Markdown("多算法对照请使用实验测试；两者共享窗口、偏移和 k。")
                     with gr.Row():
-                        window = gr.Slider(11, 151, step=2, value=defaults["window"], label="局部窗口（自适应 / Sauvola）", visible=defaults['engine_name'] in ('straidr', 'strnet2') and (any(m in (defaults['methods'], *defaults['experiment_methods']) for m in ('adaptive', 'sauvola'))), elem_classes=["lab-commit-slider"])
-                        offset = gr.Slider(0, 30, step=1, value=defaults["offset"], label="自适应阈值偏移", visible=defaults['engine_name'] in ('straidr', 'strnet2') and ('adaptive' in (defaults['methods'], *defaults['experiment_methods'])), elem_classes=["lab-commit-slider"])
+                        window = gr.Slider(11, 151, step=2, value=defaults["window"], label="局部窗口（自适应 / Sauvola）", visible=defaults['engine_name'] in ('straidr', 'strnet2') and (defaults["paper_mode"] == "gaussian_binary" or any(m in (defaults['methods'], *defaults['experiment_methods']) for m in ('adaptive', 'sauvola'))), elem_classes=["lab-commit-slider"])
+                        offset = gr.Slider(0, 30, step=1, value=defaults["offset"], label="自适应阈值偏移", visible=defaults['engine_name'] in ('straidr', 'strnet2') and (defaults["paper_mode"] == "gaussian_binary" or 'adaptive' in (defaults['methods'], *defaults['experiment_methods'])), elem_classes=["lab-commit-slider"])
                         k = gr.Slider(0, 0.5, step=0.05, value=defaults["k"], label="Sauvola k", visible=defaults['engine_name'] in ('straidr', 'strnet2') and ('sauvola' in (defaults['methods'], *defaults['experiment_methods'])), elem_classes=["lab-commit-slider"])
             with gr.Accordion("04 AI 推理", open=False, visible=defaults["engine_name"] in ("straidr", "strnet2")) as ai_settings:
                 tile = gr.Radio([("256（低内存）", 256), ("512", 512), ("768（实验）", 768), ("1024（实验）", 1024)], value=defaults["tile"], label="AI 分块")
@@ -876,7 +915,7 @@ def build_app(preferences_path=None):
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
                 with gr.Accordion("诊断图与掩膜", open=False):
-                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("推理网格原图", "inference_original"), ("推理网格合计 Mask", "combined_inference_mask"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input"),
+                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("推理网格原图", "inference_original"), ("纸张增强 BASE", "paper_preprocessed"), ("纸张增强 INFERENCE", "paper_inference"), ("推理网格合计 Mask", "combined_inference_mask"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input"),
                                      ("P1 阈值掩膜", "ai_threshold_mask"), ("有效修复掩膜", "ai_replacement_mask"),
                                      ("有效擦白掩膜", "ai_hard_erase_mask"), ("扩张掩膜", "ai_expanded_mask"),
                                      ("实际擦除墨迹", "actual_erased_mask"), ("新增墨迹", "added_ink_mask"),
@@ -905,7 +944,7 @@ def build_app(preferences_path=None):
             with gr.Tab("运行诊断"):
                 gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
-        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding]
+        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, *paper_fields]
         process_outputs = [pending, pending_archive, pending_table, pending_status]
         def progress_view():
             snapshot = runs.snapshot()
@@ -928,6 +967,8 @@ def build_app(preferences_path=None):
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
             try:
+                paper = paper_config(args[-len(PAPER_KEYS):])
+                args = args[:-len(PAPER_KEYS)]
                 options = args[-7]
                 policy = CompositionConfig(args[7], args[8], **options) if args[1] in ("straidr", "strnet2") else None
                 scale, interpolation, scale_window, halo, mirror_value, padding_value = args[-6:]
@@ -936,7 +977,7 @@ def build_app(preferences_path=None):
                                          mirror=mirror_value, padding=padding_value)
                 return process(*args[:-7], progress=lambda *a, **kw: None,
                                run_progress=runs, run_token=token, run_cancel=cancel, composition=policy,
-                               inference_options=inference_options)
+                               inference_options=inference_options, paper=paper)
             except Exception:
                 runs.finish(token, failed=True)
                 raise
@@ -970,17 +1011,22 @@ def build_app(preferences_path=None):
         settings_outputs = [ai_settings, pipeline_settings, color_settings, preprocess_settings, threads, window, offset, k]
         for control in settings_inputs:
             control.change(visible_settings, settings_inputs, settings_outputs, queue=False)
+        def paper_window_visibility(mode, method, experiment):
+            selected = set(effective_methods(method)) | set(experiment or [])
+            return gr.update(visible=mode=="gaussian_binary" or bool(selected & {"adaptive","sauvola"})), gr.update(visible=mode=="gaussian_binary" or "adaptive" in selected)
+        for control in (paper_fields[0], methods, experiment_methods):
+            control.change(paper_window_visibility, [paper_fields[0],methods,experiment_methods], [window,offset], queue=False)
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, runtime_settings, queue=False)
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, experiment_settings, queue=False)
         # Empty experiment selection resets to the explicit no-preprocessing baseline.
         experiment_methods.input(lambda chosen: chosen or ["none"], experiment_methods, experiment_methods, queue=False)
-        inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch]
+        inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch, *paper_fields]
         outputs = [color_mask, color_preview, input_preview, color_status]
         preview_btn.click(preview_stages, inputs, outputs, queue=False)
         experiment_preview.click(preview_experiment, [experiment_methods if control is methods else control for control in inputs], [experiment_gallery, experiment_status], queue=False)
-        for control in (files, max_edge, engine_name, use_color, colors, color_method, methods, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch):
+        for control in (files, max_edge, engine_name, use_color, colors, color_method, methods, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch, paper_fields[0], paper_fields[1], paper_fields[5]):
             control.change(preview_stages, inputs, outputs, queue=False)
-        for control in (window, offset, k, strength, dilation):
+        for control in (window, offset, k, strength, dilation, *[c for i,c in enumerate(paper_fields) if i not in (0,1,5)]):
             control.release(preview_stages, inputs, outputs, queue=False)
         comparison_mode.change(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
                               comparison_mode, [side_views, wipe], concurrency_id="workspace", show_progress="hidden")
@@ -1068,7 +1114,7 @@ def build_app(preferences_path=None):
         for control in (x, y, zoom):
             control.release(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace", trigger_mode="always_last")
         preference_components = dict(zip(PREFERENCE_CONTROLS, [
-            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, device, threads, cloud_edges, cloud_orient, reference, comparison_mode, kind
+            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, device, threads, cloud_edges, cloud_orient, *paper_fields, reference, comparison_mode, kind
         ]))
         def save_field(key):
             def save(value):
@@ -1076,7 +1122,7 @@ def build_app(preferences_path=None):
             return save
 
         for key, component in preference_components.items():
-            event = component.release if key in ("strength", "dilation", "window", "offset", "k") else component.input
+            event = component.release if key in ("strength", "dilation", "window", "offset", "k") or key in PAPER_KEYS[2:] and key != "sharpen" else component.input
             event(save_field(key), component, preference_notice, concurrency_id="workspace", trigger_mode="multiple")
         for control in (engine_name, device):
             control.change(environment_warning, [engine_name, device], environment_notice, queue=False)
