@@ -130,18 +130,50 @@ class InferenceConfig:
     tile: int = 512
     preset: str = "fast"
     stitch: str = "blend"
+    scale: float = 1.0
+    interpolation: str = "bicubic"
+    scale_window: bool = False
+    halo_override: int | None = None
+    mirror: str = "preset"
+    padding: str = "preset"
 
     def __post_init__(self):
         if self.model not in ("straidr", "strnet2") or self.tile not in TILE_SIZES:
             raise ValueError("Invalid AI options")
         if self.device not in ("auto", "cpu", "gpu") or not 0 <= self.threads <= 256:
             raise ValueError("Invalid device or threads")
-        if self.preset not in ("fast", "upstream") or self.stitch not in ("crop", "blend"):
+        if self.preset not in ("fast", "upstream") or self.stitch not in ("crop", "blend", "android_blend", "float_blend"):
             raise ValueError("Invalid inference preset or stitching")
+
+        if isinstance(self.scale, bool) or not isinstance(self.scale, Real) or self.scale not in (1, 1.5, 2, 2.5):
+            raise ValueError("Invalid inference scale")
+        if self.interpolation not in ("bicubic", "lanczos4") or type(self.scale_window) is not bool:
+            raise ValueError("Invalid interpolation or window scaling")
+        if self.halo_override is not None and (isinstance(self.halo_override, bool)
+                or not isinstance(self.halo_override, Integral)
+                or self.halo_override not in (64, 96, 106, 128, 192)):
+            raise ValueError("Invalid halo override")
+        if not 32 <= self.halo < self.tile / 2:
+            raise ValueError("Halo is incompatible with tile size")
+        if self.mirror not in ("preset", "none", "horizontal_flip") or self.padding not in ("preset", "edge", "reflect"):
+            raise ValueError("Invalid mirror or padding")
+        object.__setattr__(self, "scale", float(self.scale))
 
     @property
     def halo(self):
-        return tile_halo(self.tile, self.preset)
+        return tile_halo(self.tile, self.preset) if self.halo_override is None else int(self.halo_override)
+
+    @property
+    def effective_mirror(self):
+        return "horizontal_flip" if self.mirror == "horizontal_flip" or self.mirror == "preset" and self.preset == "upstream" else "none"
+
+    @property
+    def effective_padding(self):
+        return ("reflect" if self.preset == "upstream" else "edge") if self.padding == "preset" else self.padding
+
+    def options(self):
+        return {name: getattr(self, name) for name in
+                ("scale", "interpolation", "scale_window", "halo_override", "mirror", "padding")}
 
 
 @dataclass(frozen=True)
@@ -180,9 +212,11 @@ class PipelineConfig:
     def from_effective_metadata(cls, parameters, max_edge):
         inference = InferenceConfig(parameters["engine"], parameters["device"],
                                     parameters["cpu_threads_requested"] or 0, parameters["tile"],
-                                    parameters["preset"], parameters["stitch"])
-        if parameters["halo"] != inference.halo:
-            raise ValueError("Inconsistent inference halo")
+                                    parameters["preset"], parameters["stitch"], **parameters.get("inference_options", {}))
+        if (parameters["halo"] != inference.halo
+                or parameters.get("effective_mirror", inference.effective_mirror) != inference.effective_mirror
+                or parameters.get("effective_padding", inference.effective_padding) != inference.effective_padding):
+            raise ValueError("Inconsistent effective inference options")
         return cls(
             InputConfig(max_edge),
             ModelInputConfig(parameters["preprocessing"], parameters["window"],
@@ -197,16 +231,25 @@ class PipelineConfig:
         # JSON-native representation, including derived inference options.
         if self.color_preerase is not None:
             value["color_preerase"]["colors"] = list(self.color_preerase.colors)
+        value["schema_version"] = 2
         value["inference"]["halo"] = self.inference.halo
+        value["inference"]["effective_mirror"] = self.inference.effective_mirror
+        value["inference"]["effective_padding"] = self.inference.effective_padding
         return value
 
     @classmethod
     def from_dict(cls, value):
+        if value.get("schema_version", 1) not in (1, 2):
+            raise ValueError("Unsupported pipeline configuration schema")
         inference = dict(value["inference"])
         halo = inference.pop("halo", None)
+        mirror = inference.pop("effective_mirror", None)
+        padding = inference.pop("effective_padding", None)
         config = InferenceConfig(**inference)
-        if halo is not None and halo != config.halo:
-            raise ValueError("Inconsistent inference halo")
+        if (halo is not None and halo != config.halo
+                or mirror is not None and mirror != config.effective_mirror
+                or padding is not None and padding != config.effective_padding):
+            raise ValueError("Inconsistent effective inference options")
         return cls(InputConfig(**value["input"]), ModelInputConfig(**value["model_input"]),
                    config, CompositionConfig(**value["composition"]),
                    ColorPreeraseConfig.from_legacy(value.get("color_preerase")))
@@ -216,3 +259,14 @@ class PipelineConfig:
         value = self.to_dict()
         del value["composition"]
         return value
+
+    def matches_inference_identity(self, recorded):
+        if recorded == self.inference_identity():
+            return True
+        if not isinstance(recorded, dict) or "composition" in recorded or recorded.get("schema_version", 1) != 1:
+            return False
+        try:
+            previous = PipelineConfig.from_dict({**recorded, "composition": asdict(self.composition)})
+        except (TypeError, ValueError, KeyError):
+            return False
+        return previous.inference_identity() == self.inference_identity()

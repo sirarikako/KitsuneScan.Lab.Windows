@@ -90,7 +90,7 @@ def cached_inputs(page):
         if (snapshot.get("score_semantics") != SCORE_SEMANTICS
                 or snapshot.get("inference_grid") != {"width": w, "height": h}
                 or snapshot.get("composition_base") != ("color_result.png" if color_enabled else "original.png")
-                or snapshot.get("configuration") != config.inference_identity()
+                or not config.matches_inference_identity(snapshot.get("configuration"))
                 or snapshot.get("source_sha256") != meta.get("source_sha256")
                 or snapshot.get("weight_sha256") != meta["parameters"].get("weight_sha256")
                 or snapshot.get("model_revision") != meta["parameters"].get("revision")

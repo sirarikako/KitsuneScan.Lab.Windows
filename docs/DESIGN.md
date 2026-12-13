@@ -61,3 +61,5 @@ The advanced P1 form is applied explicitly and scoped to the selected page or ne
 W2 backend: spatial evaluations use the full inference grid and raw AI evidence. Reuse immutable evaluations keyed by artifact identity and composition config for viewport, diagnostic and export; cache bounded to 512 MiB.
 
 W2 UI: connected expansion, residual and noise parameter groups independently expose their controls when active. Explicit Apply updates the current scope, not inference. P1/P2 diagnostic selection uses the current composition while historical diagnostic files remain unchanged.
+
+W3 worker checkpoint: Android rc5 fixed-32-margin Float32 band accumulates per-tile RGB quantized using Double ties-to-even; float_blend is a separate unquantized experiment. Existing crop/blend unchanged. InferenceConfig resolves legacy presets or explicit overrides; scale uses Kotlin positive rounding and explicit host pixel/memory budget.

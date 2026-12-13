@@ -24,12 +24,14 @@ def report_progress(stage, done=0, total=0):
 def tiled_predict(image, predict, tile=512, halo=64, progress=None, padding="edge", stitch="crop"):
     if tile % 128 or halo < 0 or tile <= 2 * halo:
         raise ValueError("Invalid tile size/halo")
-    if stitch not in ("crop", "blend"):
+    if stitch not in ("crop", "blend", "android_blend", "float_blend"):
         raise ValueError("Invalid stitching mode")
     height, width = image.shape[:2]
     step = tile - 2 * halo
     # Edge padding works for very narrow images too.
     padded = np.pad(image, ((halo, halo + (-height % step)), (halo, halo + (-width % step)), (0, 0)), mode=padding)
+    if stitch in ("android_blend", "float_blend"):
+        return tiled_predict_band(image, padded, predict, tile, halo, progress, stitch)
     output = np.empty_like(image)
     probability = np.empty((height, width), dtype=np.float32)
     margin = min(48, halo // 2) if stitch == "blend" else 0
@@ -79,6 +81,62 @@ def tiled_predict(image, predict, tile=512, halo=64, progress=None, padding="edg
     return output, probability
 
 
+def tiled_predict_band(image, padded, predict, tile, halo, progress, stitch):
+    """rc5 fixed-margin band; true float blend is a separate experiment."""
+    h, w = image.shape[:2]
+    step, margin = tile - 2 * halo, 32
+    if halo < margin:
+        raise ValueError("Band fusion requires halo >= 32")
+    n = step + 2 * margin
+    axis = np.minimum((np.minimum(np.arange(n), np.arange(n)[::-1]).astype(np.float32) + .5) / (2 * margin), 1)
+    window = axis[:, None] * axis[None, :]
+    band = np.zeros((n, w, 5), np.float32)
+    out = np.empty_like(image)
+    scores = np.empty((h, w), np.float32)
+    total = ((h + step - 1) // step) * ((w + step - 1) // step)
+    done = 0
+    if progress:
+        progress("tiles", done, total)
+    for y in range(0, h, step):
+        for x in range(0, w, step):
+            patch = padded[y:y+tile, x:x+tile]
+            rgb, score = predict(patch)
+            if (rgb.shape != patch.shape or score.shape != patch.shape[:2]
+                    or rgb.dtype != np.float32 or not np.isfinite(rgb).all() or not np.isfinite(score).all()):
+                raise ValueError("Invalid float tile output")
+            y0,y1 = max(0,y-margin), min(h,y+step+margin)
+            x0,x1 = max(0,x-margin), min(w,x+step+margin)
+            yy,xx = y0-y+halo,x0-x+halo
+            hh,ww = y1-y0,x1-x0
+            by,bx = y0-y+margin,x0-x+margin
+            weight = window[by:by+hh,bx:bx+ww]
+            colors = np.clip(rgb[yy:yy+hh,xx:xx+ww],0,1)
+            if stitch == "android_blend":
+                colors = np.rint(colors.astype(np.float64) * 255).astype(np.float32)
+            else:
+                colors = colors * np.float32(255)
+            dest = band[by:by+hh,x0:x1]
+            dest[...,:3] += colors * weight[...,None]
+            dest[...,3] += np.clip(score[yy:yy+hh,xx:xx+ww],0,1) * weight
+            dest[...,4] += weight
+            done += 1
+            if progress:
+                progress("tiles",done,total)
+        first = max(0,y-margin)
+        end = h if y+step >= h else y+step-margin
+        if end > first:
+            rows = band[first-y+margin:end-y+margin]
+            weights = rows[...,4]
+            if not np.isfinite(weights).all() or np.any(weights <= 0):
+                raise ValueError("Invalid fusion weights")
+            out[first:end] = np.rint(rows[...,:3]/weights[...,None]).clip(0,255).astype(np.uint8)
+            scores[first:end] = (rows[...,3]/weights).clip(0,1)
+        if y+step < h:
+            band[:2*margin] = band[step:step+2*margin].copy()
+            band[2*margin:] = 0
+    return out,scores
+
+
 def handwriting_score(mask):
     # compute_mask.py stores clean=1, but loss/Loss.py trains mm against 1-mask.
     # mm already passes through Sigmoid. The loss applies another sigmoid.
@@ -89,7 +147,7 @@ def handwriting_score(mask):
     return np.clip(mask.mean(axis=0), 0, 1)
 
 
-def load_predictor(device="cpu", threads=1, horizontal_flip=False, model_name="straidr"):
+def load_predictor(device="cpu", threads=1, horizontal_flip=False, model_name="straidr", float_rgb=False):
     if device == "cpu":
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "FLAGS_paddle_num_threads"):
             os.environ[key] = str(threads)
@@ -133,7 +191,7 @@ def load_predictor(device="cpu", threads=1, horizontal_flip=False, model_name="s
                 score = (score + handwriting_score(flipped[4].numpy()[0])[:, ::-1]) / 2
         if not np.isfinite(rgb).all() or not np.isfinite(score).all():
             raise ValueError("Nonfinite model output")
-        return np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8), score
+        return (rgb.astype(np.float32, copy=False) if float_rgb else np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8)), score
     return predict, {"device": paddle.get_device(), "paddle_version": paddle.__version__,
                      "cpu_threads_requested": threads if device == "cpu" else None}
 
@@ -155,15 +213,24 @@ def main():
     parser.add_argument("--preset", choices=["fast", "upstream"], default="fast")
     parser.add_argument("--tile", type=int, choices=TILE_SIZES, default=512)
     parser.add_argument("--model", choices=["straidr", "strnet2"], default="straidr")
-    parser.add_argument("--stitch", choices=["crop", "blend"], default="crop")
+    parser.add_argument("--stitch", choices=["crop", "blend", "android_blend", "float_blend"], default="crop")
+    parser.add_argument("--halo", type=int, choices=[64,96,106,128,192])
+    parser.add_argument("--padding", choices=["edge","reflect"])
+    parser.add_argument("--mirror", choices=["none","horizontal_flip"])
     args = parser.parse_args()
     if not 0 <= args.threshold <= 1:
         parser.error("threshold out of range")
     if not 1 <= args.threads <= 256:
         parser.error("threads out of range")
+    halo = tile_halo(args.tile, args.preset) if args.halo is None else args.halo
+    padding = args.padding or ("reflect" if args.preset == "upstream" else "edge")
+    mirror = args.mirror or ("horizontal_flip" if args.preset == "upstream" else "none")
+    if halo >= args.tile / 2:
+        parser.error("halo incompatible with tile")
     report_progress("loading")
     started = time.perf_counter()
-    predict, metrics = load_predictor(args.device, args.threads, args.preset == "upstream", args.model)
+    predict, metrics = load_predictor(args.device, args.threads, mirror == "horizontal_flip", args.model,
+                                      float_rgb=args.stitch in ("android_blend", "float_blend"))
     metrics["model_load_seconds"] = round(time.perf_counter() - started, 6)
     if args.smoke:
         size = args.tile if args.device == "gpu" else 128
@@ -185,14 +252,13 @@ def main():
             model_input = np.array(source.convert("RGB"))
         if model_input.shape != image.shape:
             raise ValueError("Model input dimensions must match source")
-    halo = tile_halo(args.tile, args.preset)
-    padding = "reflect" if args.preset == "upstream" else "edge"
     started = time.perf_counter()
     restored, score = tiled_predict(model_input, predict, args.tile, halo, report_progress, padding, args.stitch)
     metrics["inference_seconds"] = round(time.perf_counter() - started, 6)
     step = args.tile - 2 * halo
     metrics["tiles"] = ((image.shape[0] + step - 1) // step) * ((image.shape[1] + step - 1) // step)
-    metrics["model_forwards"] = metrics["tiles"] * (2 if args.preset == "upstream" else 1)
+    metrics["model_forwards"] = metrics["tiles"] * (2 if mirror == "horizontal_flip" else 1)
+    metrics.update({"halo": halo, "padding": padding, "mirror": mirror, "stitch": args.stitch})
     metrics["score_min"] = float(score.min())
     metrics["score_max"] = float(score.max())
     metrics["score_mean"] = float(score.mean())
