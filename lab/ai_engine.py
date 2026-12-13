@@ -24,6 +24,7 @@ from .preprocess import normalize_illumination, preprocess, METHODS
 from .pipeline_config import CompositionConfig, InferenceConfig, ModelInputConfig
 from .artifact_contract import SCORE_SEMANTICS
 from .postprocess import compose
+from .grid import plan_inference, effective_window, resize_rgb, resize_mask
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -68,6 +69,12 @@ class StraidrEngine:
     stitch: str = "blend"
     color: ColorEngine | None = None
     composition: CompositionConfig | None = None
+    scale: float = 1.0
+    interpolation: str = "bicubic"
+    scale_window: bool = False
+    halo_override: int | None = None
+    mirror: str = "preset"
+    padding: str = "preset"
     requested_device: str = field(init=False, repr=False, compare=False)
     requested_threads: int = field(init=False, repr=False, compare=False)
 
@@ -79,7 +86,7 @@ class StraidrEngine:
             object.__setattr__(self, "mode", self.composition.mode)
         if self.composition is None:
             CompositionConfig(self.threshold, self.mode)
-        InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch)
+        self.inference_config
         ModelInputConfig(self.preprocessing, self.window, self.offset, self.sauvola_k)
         object.__setattr__(self, "requested_device", self.device)
         object.__setattr__(self, "requested_threads", self.threads)
@@ -112,11 +119,20 @@ class StraidrEngine:
     def policy(self):
         return self.composition if self.composition is not None else CompositionConfig(self.threshold, self.mode)
 
+    @property
+    def inference_config(self):
+        return InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch,
+                               self.scale, self.interpolation, self.scale_window, self.halo_override,
+                               self.mirror, self.padding)
+
     def metadata(self):
         manifest = json.loads((STR_MANIFEST if self.name == "strnet2" else MANIFEST).read_text(encoding="utf-8"))
         return {"engine": self.name, "threshold": self.threshold, "mode": self.mode,
                 "composition": asdict(self.policy),
-                "tile": self.tile, "halo": tile_halo(self.tile, self.preset),
+                "tile": self.tile, "halo": self.inference_config.halo,
+                "inference_options": self.inference_config.options(),
+                "effective_mirror": self.inference_config.effective_mirror,
+                "effective_padding": self.inference_config.effective_padding,
                 "preset": self.preset, "illumination": self.preprocessing == "normalize",
                 "preprocessing": self.preprocessing, "window": self.window, "offset": self.offset,
                 "sauvola_k": self.sauvola_k, "stitch": self.stitch,
@@ -130,7 +146,14 @@ class StraidrEngine:
     def run_with_progress(self, image, progress, cancel=None):
         check_cancel(cancel)
         validate_image(image)
+        config = self.inference_config
+        plan = plan_inference(image.shape[1], image.shape[0], config)
         python = self.python()
+        scale_started = time.perf_counter()
+        image = resize_rgb(image, plan.width, plan.height, config.interpolation)
+        scale_seconds = time.perf_counter() - scale_started
+        inference_original = image
+        scaled = (plan.width, plan.height) != (plan.base_width, plan.base_height)
         color_result = None
         if self.color is not None:
             if progress:
@@ -143,7 +166,9 @@ class StraidrEngine:
             metrics = Path(temp) / "performance.json"
             raw = Path(temp) / "ai_raw.png"
             score_path = Path(temp) / "score.npy"
-            model_input = preprocess(image, self.preprocessing, self.window, self.offset, self.sauvola_k) if self.preprocessing != "none" else None
+            window = effective_window(self.window, config.scale, config.scale_window)
+            model_input = preprocess(image, self.preprocessing, self.window, self.offset, self.sauvola_k,
+                                     effective_window=window) if self.preprocessing != "none" else None
             Image.fromarray(image).save(source)
             check_cancel(cancel)
             command = [str(python), "-B", "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
@@ -151,6 +176,8 @@ class StraidrEngine:
                        "--mode", self.mode if self.mode in ("masked", "full") else "full", "--tile", str(self.tile), "--device", self.device,
                        "--threads", str(self.threads), "--metrics", str(metrics),
                        "--raw-output", str(raw), "--score-output", str(score_path), "--preset", self.preset, "--model", self.name, "--stitch", self.stitch]
+            command += ["--halo", str(config.halo), "--mirror", config.effective_mirror,
+                        "--padding", config.effective_padding]
             if model_input is not None:
                 model_path = Path(temp) / "model_input.png"
                 Image.fromarray(model_input).save(model_path)
@@ -180,7 +207,18 @@ class StraidrEngine:
                                     "ai_mask": evaluated.diagnostics["ai_threshold_mask"]})
                 combined = np.maximum(combined, color_result.mask)
                 performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
-            return ErasureResult(evaluated.image, combined, performance, diagnostics)
+            if scaled:
+                diagnostics["inference_original"] = inference_original
+                diagnostics["combined_inference_mask"] = combined
+            restore_started = time.perf_counter()
+            result = resize_rgb(evaluated.image, plan.base_width, plan.base_height, config.interpolation)
+            mask = resize_mask(combined, plan.base_width, plan.base_height)
+            performance.update({"scale_seconds": scale_seconds,
+                                "restore_seconds": time.perf_counter() - restore_started,
+                                "effective_window": window, "estimated_peak_host_bytes": plan.estimated_peak_bytes,
+                                "base_width": plan.base_width, "base_height": plan.base_height,
+                                "inference_width": plan.width, "inference_height": plan.height})
+            return ErasureResult(result, mask, performance, diagnostics)
 
 
 def run_worker(command, progress=None, timeout=1800, cancel=None, env=None):

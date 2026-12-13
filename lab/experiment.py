@@ -114,7 +114,9 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             info["artifact_contract"] = artifact_metadata(
                 page, GridSize.from_array(source_image), GridSize.from_array(image),
                 GridSize.from_array(result.image), cloud=cloud,
-                color_enabled=bool(info["parameters"].get("color_preerase")))
+                color_enabled=bool(info["parameters"].get("color_preerase")),
+                inference=GridSize.from_array(result.diagnostics["score"]) if isinstance(engine, StraidrEngine) else None,
+                interpolation=engine.interpolation if isinstance(engine, StraidrEngine) else "bicubic")
             if isinstance(engine, StraidrEngine):
                 config = PipelineConfig.from_effective_metadata(info["parameters"], max_edge)
                 info["pipeline_config"] = config.to_dict()

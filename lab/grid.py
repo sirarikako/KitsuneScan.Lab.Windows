@@ -39,6 +39,8 @@ def plan_inference(width, height, config):
     padded_w = w + 2 * config.halo + (-w % step)
     padded_h = h + 2 * config.halo + (-h % step)
     estimate = 120 * pixels + 12 * width * height + 3 * padded_w * padded_h + 24 * config.tile**2
+    if config.stitch in ('android_blend', 'float_blend'):
+        estimate += 20 * w * (step + 64)
     if estimate > MAX_ESTIMATED_BYTES:
         raise ValueError("Estimated image-processing memory exceeds 6 GiB")
     return ScalePlan(width, height, w, h, estimate)

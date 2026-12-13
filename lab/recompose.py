@@ -15,6 +15,7 @@ from PIL import Image
 from .pipeline_config import CompositionConfig
 from .artifact_contract import SCORE_SEMANTICS, SCHEMA_VERSION, REGISTRY
 from .postprocess import compose, validate_scores, COMPOSITION_DIAGNOSTICS
+from .grid import resize_rgb, resize_mask, plan_inference
 
 _SPATIAL_CACHE_LIMIT = 512 * 1024 * 1024
 _spatial_cache = OrderedDict()
@@ -69,7 +70,16 @@ def cached_inputs(page):
     if _score_signature(score_path) != signature:
         raise ValueError("Cached score changed during validation")
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
-    required = ["original.png", "ai_raw.png"]
+    with Image.open(page / "original.png") as image:
+        bw, bh = image.size
+    contract = meta.get("artifact_contract")
+    scaled = (bw, bh) != (w, h)
+    if scaled and (contract is None or contract.get("schema_version") != 2):
+        raise ValueError("Scaled cache requires grid contract v2")
+    expected = "color_result.png" if color_enabled else ("inference_original.png" if scaled else "original.png")
+    required = ["ai_raw.png", expected]
+    if scaled:
+        required.append("inference_original.png")
     if color_enabled:
         required += ["color_result.png", "color_mask.png"]
     for name in required:
@@ -78,18 +88,22 @@ def cached_inputs(page):
                 raise ValueError(f"Cached dimensions mismatch: {name}")
     contract = meta.get("artifact_contract")
     if contract is not None:
-        if contract.get("schema_version") != SCHEMA_VERSION or contract.get("grids", {}).get("INFERENCE") != {"width": w, "height": h}:
+        if (contract.get("schema_version") not in (1, SCHEMA_VERSION)
+                or contract.get("grids", {}).get("INFERENCE") != {"width": w, "height": h}
+                or contract.get("grids", {}).get("BASE") != {"width": bw, "height": bh}):
             raise ValueError("Invalid cached grid contract")
-        expected = "color_result.png" if color_enabled else "original.png"
         if contract.get("composition_base") != expected:
             raise ValueError("Invalid cached composition base")
     snapshot = meta.get("inference_snapshot")
     if snapshot is not None:
         from .pipeline_config import PipelineConfig
         config = PipelineConfig.from_dict(meta["pipeline_config"])
+        plan = plan_inference(bw, bh, config.inference)
+        if (plan.width, plan.height) != (w, h):
+            raise ValueError("Inconsistent cached inference scale")
         if (snapshot.get("score_semantics") != SCORE_SEMANTICS
                 or snapshot.get("inference_grid") != {"width": w, "height": h}
-                or snapshot.get("composition_base") != ("color_result.png" if color_enabled else "original.png")
+                or snapshot.get("composition_base") != expected
                 or not config.matches_inference_identity(snapshot.get("configuration"))
                 or snapshot.get("source_sha256") != meta.get("source_sha256")
                 or snapshot.get("weight_sha256") != meta["parameters"].get("weight_sha256")
@@ -103,7 +117,7 @@ def cached_inputs(page):
 def _model_input_reference(page, meta, width, height):
     """Never invent a model input alias for a transformed or unknown input."""
     parameters = meta.get("parameters", {})
-    legacy_base = "color_result.png" if parameters.get("color_preerase") else "original.png"
+    legacy_base = _composition_base(meta)
     contract = meta.get("artifact_contract")
     snapshot = meta.get("inference_snapshot")
     declared = contract.get("model_input") if contract is not None else None
@@ -125,6 +139,36 @@ def _model_input_reference(page, meta, width, height):
     if snapshot is not None and parameters.get("composition") is not None:
         raise ValueError("Missing or inconsistent actual model input for current snapshot")
     return None
+
+
+def _composition_base(meta):
+    contract = meta.get("artifact_contract") or {}
+    return contract.get("composition_base", "color_result.png" if meta.get("parameters", {}).get("color_preerase") else "original.png")
+
+
+def _base_size(page, meta):
+    grid = (meta.get("artifact_contract") or {}).get("grids", {}).get("BASE")
+    if grid:
+        return grid["width"], grid["height"]
+    with Image.open(page / "original.png") as image:
+        return image.size
+
+
+def _output_arrays(page, meta, evaluated):
+    mask = evaluated.mask
+    if meta.get("parameters", {}).get("color_preerase"):
+        with Image.open(page / "color_mask.png") as color:
+            mask = np.maximum(mask, np.array(color.convert("L")))
+    bw, bh = _base_size(page, meta)
+    interpolation = meta.get("parameters", {}).get("inference_options", {}).get("interpolation", "bicubic")
+    return resize_rgb(evaluated.image, bw, bh, interpolation), resize_mask(mask, bw, bh), mask
+
+
+def _bounds(w, h, x, y, zoom):
+    cw, ch = max(1, round(w / zoom)), max(1, round(h / zoom))
+    left = max(0, min(w - cw, round(x / 100 * w - cw / 2)))
+    top = max(0, min(h - ch, round(y / 100 * h - ch / 2)))
+    return left, top, left + cw, top + ch
 
 
 def _read_rgb(page, name, bounds=None):
@@ -149,6 +193,8 @@ def _spatial_identity(page, base, model_name):
     names = {"metadata.json", "score.npy", base, "ai_raw.png", "original.png"}
     if model_name:
         names.add(model_name)
+    if (page / "color_mask.png").is_file():
+        names.add("color_mask.png")
     return tuple((name, _score_signature(page / name)) for name in sorted(names))
 
 
@@ -193,11 +239,13 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1, *, policy=None, di
     top = max(0, min(h - ch, round(y / 100 * h - ch / 2)))
     bounds = (left, top, left + cw, top + ch)
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
-    base = "color_result.png" if color_enabled else "original.png"
+    base = _composition_base(meta)
     model_name = _model_input_reference(page, meta, w, h)
+    bw, bh = _base_size(page, meta)
+    scaled = (bw, bh) != (w, h)
     if diagnostic is not None and diagnostic not in COMPOSITION_DIAGNOSTICS:
         raise ValueError("Unknown live composition diagnostic")
-    if policy.has_spatial:
+    if policy.has_spatial or scaled:
         evaluated, _ = _full_evaluation(page, score, policy, base, model_name)
         def view(array):
             return array[top:top + ch, left:left + cw]
@@ -209,8 +257,13 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1, *, policy=None, di
                             policy, model_input=model_input, diagnostics=diagnostic is not None)
         def view(array):
             return array
-    result, mask = view(evaluated.image), view(evaluated.mask)
-    if color_enabled:
+    if scaled:
+        full_result, full_mask, _ = _output_arrays(page, meta, evaluated)
+        l, t, rr, bb = _bounds(bw, bh, x, y, zoom)
+        result, mask = full_result[t:bb, l:rr], full_mask[t:bb, l:rr]
+    else:
+        result, mask = view(evaluated.image), view(evaluated.mask)
+    if color_enabled and not scaled:
         with Image.open(page / "color_mask.png") as color_mask:
             mask = np.maximum(mask, np.array(color_mask.convert("L").crop(bounds)))
     outputs = [Image.fromarray(result), Image.fromarray(mask)]
@@ -231,23 +284,20 @@ def export_cached(page, root, threshold, mode, *, policy=None):
     page = Path(page)
     meta, score = cached_inputs(page)
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
-    base = "color_result.png" if color_enabled else "original.png"
+    base = _composition_base(meta)
     model_name = _model_input_reference(page, meta, score.shape[1], score.shape[0])
+    scaled = _base_size(page, meta) != (score.shape[1], score.shape[0])
     cache_hit = False
     original = _read_rgb(page, base)
-    if policy.has_spatial:
+    if policy.has_spatial or scaled:
         evaluated, cache_hit = _full_evaluation(page, score, policy, base, model_name)
     else:
         restored = _read_rgb(page, "ai_raw.png")
         model_input = (original if model_name == base else _read_rgb(page, model_name)) if model_name else None
         evaluated = compose(original, restored, score, policy, model_input=model_input, diagnostics=True)
-    result, mask = evaluated.image, evaluated.mask
+    result, mask, inference_mask = _output_arrays(page, meta, evaluated)
     ai_mask = evaluated.diagnostics["ai_threshold_mask"]
-    if color_enabled:
-        with Image.open(page / "color_mask.png") as color_mask:
-            mask = np.maximum(mask, np.array(color_mask.convert("L")))
-        with Image.open(page / "original.png") as source:
-            original = np.array(source.convert("RGB"))
+    original = _read_rgb(page, "original.png")
     changed = np.any(original != result, axis=2).astype(np.uint8) * 255
     folder = Path(root) / ("recompose-" + uuid4().hex)
     dest = folder / "page-001"
@@ -259,6 +309,8 @@ def export_cached(page, root, threshold, mode, *, policy=None):
             Image.fromarray(array).save(dest / f"{name}.png")
         if color_enabled:
             Image.fromarray(ai_mask).save(dest / "ai_mask.png")
+        if scaled:
+            Image.fromarray(inference_mask).save(dest / "combined_inference_mask.png")
         meta["recomposed_from"] = f"{page.parent.name}/{page.name}"
         meta["original_inference_seconds"] = meta.get("original_inference_seconds", meta.get("seconds"))
         for name in COMPOSITION_DIAGNOSTICS:

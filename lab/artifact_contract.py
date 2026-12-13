@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCORE_SEMANTICS = "handwriting_mean_direct_v2"
 
 
@@ -61,6 +61,8 @@ REGISTRY = {
         Diagnostic("mask", "识别掩膜", "composition", "BASE", "engine_selected_pixels", True, True, data_type="gray8"),
         Diagnostic("changed", "像素变化", "output", "BASE", "actual_rgb_difference", True, True, data_type="gray8"),
         Diagnostic("score", "手写分数显示", "inference", "INFERENCE", "uncalibrated_score_visualization", nearest=True, data_type="gray8"),
+        Diagnostic("inference_original", "推理网格原图", "scale", "INFERENCE", "scaled_base_rgb"),
+        Diagnostic("combined_inference_mask", "推理网格合并掩膜", "composition", "INFERENCE", "engine_selected_pixels", True, True, data_type="gray8"),
         Diagnostic("ai_raw", "AI 原始输出", "inference", "INFERENCE", "model_restored_rgb"),
         Diagnostic("model_input", "实际模型输入", "model_input", "INFERENCE", "model_input_rgb"),
         Diagnostic("color_result", "彩笔预擦除结果", "color_preerase", "INFERENCE", "color_preerase_rgb"),
@@ -83,7 +85,7 @@ DIAGNOSTIC_IMAGES = set(REGISTRY) - {"source_original", "original", "result"}
 MASK_IMAGES = {name for name in DIAGNOSTIC_IMAGES if REGISTRY[name].nearest}
 
 
-def artifact_metadata(page, source, base, output, cloud=False, color_enabled=False):
+def artifact_metadata(page, source, base, output, cloud=False, color_enabled=False, *, inference=None, interpolation='bicubic'):
     page = Path(page)
     local_ai = not cloud and (page / "score.npy").is_file()
     grids = {"SOURCE": source.to_dict(), "BASE": base.to_dict()}
@@ -97,8 +99,11 @@ def artifact_metadata(page, source, base, output, cloud=False, color_enabled=Fal
             with Image.open(page / "api_input.png") as image:
                 grids["CLOUD_INPUT"] = GridSize(*image.size).to_dict()
     elif local_ai:
-        grids["INFERENCE"] = base.to_dict()
-        mappings["BASE_to_INFERENCE"] = base.mapping_from(base)
+        inference = inference or base
+        grids["INFERENCE"] = inference.to_dict()
+        mappings["BASE_to_INFERENCE"] = inference.mapping_from(base)
+        mappings["INFERENCE_to_BASE"] = base.mapping_from(inference)
+        mappings["INFERENCE_to_BASE"].update({"rgb_interpolation": interpolation, "mask_interpolation": "nearest_exact"})
 
     artifacts = []
     for name, item in REGISTRY.items():
@@ -114,7 +119,7 @@ def artifact_metadata(page, source, base, output, cloud=False, color_enabled=Fal
                           "stage": "inference", "grid": "INFERENCE", "data_type": "float32",
                           "semantics": SCORE_SEMANTICS, "is_mask": False, "optional": False,
                           "available": True, "interpolation": None})
-        base_file = "color_result.png" if color_enabled else "original.png"
+        base_file = "color_result.png" if color_enabled else ("inference_original.png" if inference != base else "original.png")
         result["composition_base"] = base_file
         result["model_input"] = "model_input.png" if (page / "model_input.png").is_file() else base_file
     # The source is recoverable from original.png only if no resizing occurred.
