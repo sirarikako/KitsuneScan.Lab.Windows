@@ -61,6 +61,26 @@ REGISTRY = {
         Diagnostic("mask", "识别掩膜", "composition", "BASE", "engine_selected_pixels", True, True, data_type="gray8"),
         Diagnostic("changed", "像素变化", "output", "BASE", "actual_rgb_difference", True, True, data_type="gray8"),
         Diagnostic("score", "手写分数显示", "inference", "INFERENCE", "uncalibrated_score_visualization", nearest=True, data_type="gray8"),
+        Diagnostic("enhanced_before_border_cleanup", "边缘处理前", "border", "BASE", "enhanced_before_border_cleanup", False, False, data_type="rgb8"),
+        Diagnostic("enhanced_after_border_cleanup", "边缘处理后", "border", "BASE", "enhanced_after_border_cleanup", False, False, data_type="rgb8"),
+        Diagnostic("edge_shadow_compensated", "阴影补偿结果", "border", "BASE", "edge_shadow_compensated", False, False, data_type="rgb8"),
+        Diagnostic("border_candidate_mask", "边缘候选", "border", "BASE", "border_candidate_mask", True, True, data_type="gray8"),
+        Diagnostic("border_connected_candidate_mask", "V1 连通候选", "border", "BASE", "border_connected_candidate_mask", True, True, data_type="gray8"),
+        Diagnostic("border_profile_candidate_mask", "V2 轮廓候选", "border", "BASE", "border_profile_candidate_mask", True, True, data_type="gray8"),
+        Diagnostic("border_rejected_mask", "边缘拒绝", "border", "BASE", "border_rejected_mask", True, True, data_type="gray8"),
+        Diagnostic("border_protected_mask", "笔画保护", "border", "BASE", "border_protected_mask", True, True, data_type="gray8"),
+        Diagnostic("border_cleanup_mask", "实际边缘清理", "border", "BASE", "border_cleanup_mask", True, True, data_type="gray8"),
+        Diagnostic("border_profile_overlay", "V2 轮廓观察", "border", "BASE", "border_profile_overlay", False, False, data_type="rgb8"),
+        Diagnostic("border_profile_confidence", "V2 置信度", "border", "BASE", "border_profile_confidence", False, True, data_type="gray8"),
+        Diagnostic("paper_boundary_overlay", "V3 动态纸边", "border", "BASE", "paper_boundary_overlay", False, False, data_type="rgb8"),
+        Diagnostic("paper_boundary_confidence", "V3 置信度", "border", "BASE", "paper_boundary_confidence", False, True, data_type="gray8"),
+        Diagnostic("exterior_background_mask", "V3 外部背景", "border", "BASE", "exterior_background_mask", True, True, data_type="gray8"),
+        Diagnostic("content_protection_mask", "V3 内容保护", "border", "BASE", "content_protection_mask", True, True, data_type="gray8"),
+        Diagnostic("edge_residual_cleanup_mask", "V3 残留清理", "border", "BASE", "edge_residual_cleanup_mask", True, True, data_type="gray8"),
+        Diagnostic("edge_noise_candidate_mask", "边缘噪点候选（只诊断）", "border", "BASE", "edge_noise_candidate_mask", True, True, data_type="gray8"),
+        Diagnostic("edge_noise_removed_mask", "边缘噪点删除（未启用）", "border", "BASE", "edge_noise_removed_mask", True, True, data_type="gray8"),
+        Diagnostic("background_estimation", "阴影背景估计", "border", "BASE", "background_estimation", False, True, data_type="gray8"),
+        Diagnostic("edge_shadow_gain_map", "阴影补偿增益图", "border", "BASE", "edge_shadow_gain_map", False, True, data_type="gray8"),
         Diagnostic("paper_preprocessed", "纸张预处理 BASE", "paper", "BASE", "paper_preprocessed_rgb"),
         Diagnostic("paper_inference", "纸张处理推理底图", "scale", "INFERENCE", "scaled_paper_rgb"),
         Diagnostic("inference_original", "推理网格原图", "scale", "INFERENCE", "scaled_base_rgb"),
@@ -82,6 +102,7 @@ REGISTRY = {
         Diagnostic("api_input", "API 输入", "cloud", "CLOUD_INPUT", "uploaded_image"),
     )
 }
+BORDER_DIAGNOSTICS = tuple(name for name, item in REGISTRY.items() if item.stage == "border")
 # Preserve the historical preview whitelist and score visualization interpolation.
 DIAGNOSTIC_IMAGES = set(REGISTRY) - {"source_original", "original", "result"}
 MASK_IMAGES = {name for name in DIAGNOSTIC_IMAGES if REGISTRY[name].nearest}

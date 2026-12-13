@@ -8,6 +8,7 @@ import math
 from numbers import Real, Integral
 from .ai_config import TILE_SIZES, tile_halo
 from .paper import PaperConfig
+from .border_options import BorderConfig
 
 METHODS = ("none", "normalize", "gray", "clahe", "otsu", "adaptive", "sauvola")
 
@@ -237,6 +238,8 @@ class PipelineConfig:
         # Preserve default identities of historical snapshots.
         if self.paper == PaperConfig():
             value.pop("paper")
+        elif self.paper.border == BorderConfig():
+            value["paper"].pop("border")
         value["schema_version"] = 2
         value["inference"]["halo"] = self.inference.halo
         value["inference"]["effective_mirror"] = self.inference.effective_mirror

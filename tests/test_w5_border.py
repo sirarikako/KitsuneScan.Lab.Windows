@@ -66,3 +66,13 @@ def test_cancel():
     def cancel():raise RuntimeError("cancelled")
     with pytest.raises(RuntimeError,match="cancelled"):
         clean_edges(sheet(),sheet(),BorderConfig(remove_border=True),cancel)
+
+
+def test_document_prepare_preserves_legacy_method_with_independent_edges():
+    from lab.paper import PaperConfig,prepare_document
+    image=sheet()
+    result,method,report,images=prepare_document(image,PaperConfig(border=BorderConfig(remove_border=True)),"adaptive")
+    assert method=="adaptive" and report["edgeChanged"]
+    assert report["border"]["removed"]>0
+    assert images["enhanced_after_border_cleanup"].shape==image.shape
+    assert np.array_equal(result,images["enhanced_after_border_cleanup"])

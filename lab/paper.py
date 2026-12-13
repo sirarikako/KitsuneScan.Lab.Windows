@@ -4,6 +4,7 @@ from numbers import Integral, Real
 from time import perf_counter
 import math
 import numpy as np
+from .border_options import BorderConfig
 
 
 @dataclass(frozen=True)
@@ -40,11 +41,12 @@ class PaperConfig:
     mode: str = "legacy"
     enhancement: EnhancementConfig = EnhancementConfig()
     android_color_guard: bool = False
+    border: BorderConfig = BorderConfig()
 
     def __post_init__(self):
         if self.mode not in ("legacy","none","auto","color_enhancement","gaussian_binary"):
             raise ValueError("Invalid paper mode")
-        if not isinstance(self.enhancement, EnhancementConfig) or type(self.android_color_guard) is not bool:
+        if not isinstance(self.enhancement, EnhancementConfig) or type(self.android_color_guard) is not bool or not isinstance(self.border, BorderConfig):
             raise ValueError("Invalid paper config")
 
     @classmethod
@@ -53,6 +55,7 @@ class PaperConfig:
             return cls()
         v = dict(value)
         v["enhancement"] = EnhancementConfig(**v.get("enhancement",{}))
+        v["border"] = BorderConfig(**v.get("border",{}))
         return cls(**v)
 
 
@@ -205,3 +208,19 @@ def prepare_paper(image, config, method, check_cancel=lambda:None):
     result=enhance_color(image,config.enhancement,check_cancel) if actual=="color_enhancement" else image
     return result, "adaptive" if actual=="gaussian_binary" else "none", dict(
         requested=asdict(config),actual=actual,analysis=analysis,changed=result is not image)
+
+
+def prepare_document(image, config, method, check_cancel=lambda:None, diagnostics=True):
+    """Paper enhancement -> edge cleanup, before scaling/color/binary stages."""
+    from dataclasses import asdict
+    prepared, actual, report = prepare_paper(image,config,method,check_cancel)
+    if not config.border.enabled:
+        return prepared,actual,report,{}
+    from .border import clean_edges
+    result, edges, images = clean_edges(image,prepared,config.border,check_cancel,diagnostics)
+    if report is None:
+        report=dict(requested=asdict(config),actual="legacy",analysis=analyze(image,check_cancel),changed=False)
+    report["border"]=edges
+    report["edgeChanged"]=result is not prepared
+    report["changed"]=result is not image
+    return result,actual,report,images

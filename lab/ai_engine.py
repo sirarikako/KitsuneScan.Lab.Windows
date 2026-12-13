@@ -25,7 +25,8 @@ from .pipeline_config import CompositionConfig, InferenceConfig, ModelInputConfi
 from .artifact_contract import SCORE_SEMANTICS
 from .postprocess import compose
 from .grid import plan_inference, effective_window, resize_rgb, resize_mask
-from .paper import PaperConfig, prepare_paper
+from .paper import PaperConfig, prepare_document
+from .grid import MAX_ESTIMATED_BYTES
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -154,8 +155,10 @@ class StraidrEngine:
         plan = plan_inference(image.shape[1], image.shape[0], config)
         python = self.python()
         original_base = image
+        if self.paper.border.enabled and plan.estimated_peak_bytes + 50*plan.base_width*plan.base_height > MAX_ESTIMATED_BYTES:
+            raise ValueError("边缘诊断与推理的估算主机内存超过6 GiB，请降低尺寸")
         paper_started = time.perf_counter()
-        prepared, actual_method, paper_report = prepare_paper(image, self.paper, self.preprocessing, lambda: check_cancel(cancel))
+        prepared, actual_method, paper_report, border_diagnostics = prepare_document(image, self.paper, self.preprocessing, lambda: check_cancel(cancel))
         paper_seconds = time.perf_counter() - paper_started
         scale_started = time.perf_counter()
         image = resize_rgb(prepared, plan.width, plan.height, config.interpolation)
@@ -216,6 +219,7 @@ class StraidrEngine:
                                 model_input=image if model_input is None else model_input,
                                 diagnostics=True, check_cancel=lambda: check_cancel(cancel))
             diagnostics.update(evaluated.diagnostics)
+            diagnostics.update(border_diagnostics)
             performance["quality_composition"] = evaluated.statistics
             combined = evaluated.mask
             if color_result is not None:
