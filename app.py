@@ -57,7 +57,7 @@ def preview_input(files, max_edge, method, window, offset, k):
         return None
     try:
         image = resize_for_processing(load_image(Path(files[0])), int(max_edge))
-        out = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k), effective_window=adjusted_window))
+        out = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k)))
         out.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
         return out
     except Exception as exc:
@@ -122,7 +122,7 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
         if engine_name != "opencv":
             labels = {value: label for label, value in PREPROCESS_CHOICES}
             for method in effective_methods(methods):
-                result = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k)))
+                result = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k), effective_window=adjusted_window))
                 result.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
                 previews.append((result, labels[method]))
         return color_mask, color_image, previews, status

@@ -99,6 +99,10 @@ def test_render_decodes_only_displayed_images(monkeypatch, tmp_path):
     from PIL import Image
     state = {"folder": str(tmp_path), "pages": ["page-001"],
              "policies": {"page-001": (0.5, "full")}}
+    import json
+    page = tmp_path / "page-001"
+    page.mkdir()
+    (page / "metadata.json").write_text(json.dumps({"artifact_contract": {"grids": {"BASE": {"width":10,"height":10}, "INFERENCE": {"width":10,"height":10}}}}))
     reads = []
     def read(path, name, *args):
         reads.append(name)
