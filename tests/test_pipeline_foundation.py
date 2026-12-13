@@ -1,5 +1,5 @@
 """W0 synthetic regression. No external models or personal document data."""
-from dataclasses import replace
+from dataclasses import replace, asdict
 import json
 from pathlib import Path
 import zipfile
@@ -39,7 +39,7 @@ def test_config_roundtrip_and_inference_identity():
 
 @pytest.mark.parametrize("create", [
     lambda: CompositionConfig(float("nan")),
-    lambda: CompositionConfig(.5, "hybrid"),
+    lambda: CompositionConfig(.9, "hybrid", .8),
     lambda: InputConfig(2000),
     lambda: ModelInputConfig("adaptive", 100),
     lambda: InferenceConfig(tile=128),
@@ -198,7 +198,7 @@ def test_batch_config_cache_and_legacy_pixel_semantics(tmp_path, monkeypatch, mo
         with zipfile.ZipFile(variant) as z:
             revised = json.loads(z.read("summary.json"))[0]
             assert revised["inference_snapshot"] == row["inference_snapshot"]
-            assert revised["pipeline_config"]["composition"] == {"threshold": .9, "mode": "masked"}
+            assert revised["pipeline_config"]["composition"] == asdict(CompositionConfig(.9, "masked"))
             assert z.read("page-001/score.npy") == original["score.npy"]
         assert {p.name: p.read_bytes() for p in page.iterdir()} == original
     assert len(calls) == len(METHODS)

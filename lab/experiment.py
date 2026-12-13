@@ -114,7 +114,9 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             info["artifact_contract"] = artifact_metadata(
                 page, GridSize.from_array(source_image), GridSize.from_array(image),
                 GridSize.from_array(result.image), cloud=cloud,
-                color_enabled=bool(info["parameters"].get("color_preerase")))
+                color_enabled=bool(info["parameters"].get("color_preerase")),
+                inference=GridSize.from_array(result.diagnostics["score"]) if isinstance(engine, StraidrEngine) else None,
+                interpolation=engine.interpolation if isinstance(engine, StraidrEngine) else "bicubic")
             if isinstance(engine, StraidrEngine):
                 config = PipelineConfig.from_effective_metadata(info["parameters"], max_edge)
                 info["pipeline_config"] = config.to_dict()
@@ -163,7 +165,15 @@ def preview_image(page: Path, name: str, x: float, y: float, zoom: float):
         raise ValueError("Unknown image")
     path = page / f"{name}.png"
     if not path.exists() and name in DIAGNOSTIC_IMAGES:
-        return None
+        if name == "model_input":
+            meta = json.loads((page / "metadata.json").read_text(encoding="utf-8")) if (page / "metadata.json").is_file() else {}
+            alias = (meta.get("artifact_contract") or {}).get("model_input")
+            if alias in ("inference_original.png", "color_result.png") and (page / alias).is_file():
+                path = page / alias
+            else:
+                return None
+        else:
+            return None
     with Image.open(path) as source:
         width, height = source.size
         cw, ch = max(1, round(width / zoom)), max(1, round(height / zoom))

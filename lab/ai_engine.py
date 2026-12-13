@@ -23,6 +23,10 @@ from .cancellation import check_cancel
 from .preprocess import normalize_illumination, preprocess, METHODS
 from .pipeline_config import CompositionConfig, InferenceConfig, ModelInputConfig
 from .artifact_contract import SCORE_SEMANTICS
+from .postprocess import compose
+from .grid import plan_inference, effective_window, resize_rgb, resize_mask
+from .paper import PaperConfig, prepare_document
+from .grid import MAX_ESTIMATED_BYTES
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -66,12 +70,28 @@ class StraidrEngine:
     sauvola_k: float = 0.2
     stitch: str = "blend"
     color: ColorEngine | None = None
+    composition: CompositionConfig | None = None
+    scale: float = 1.0
+    interpolation: str = "bicubic"
+    scale_window: bool = False
+    halo_override: int | None = None
+    mirror: str = "preset"
+    padding: str = "preset"
+    paper: PaperConfig = PaperConfig()
     requested_device: str = field(init=False, repr=False, compare=False)
     requested_threads: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        CompositionConfig(self.threshold, self.mode)
-        InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch)
+        if self.composition is not None:
+            if not isinstance(self.composition, CompositionConfig):
+                raise ValueError("Invalid composition")
+            object.__setattr__(self, "threshold", self.composition.threshold)
+            object.__setattr__(self, "mode", self.composition.mode)
+        if self.composition is None:
+            CompositionConfig(self.threshold, self.mode)
+        self.inference_config
+        if not isinstance(self.paper, PaperConfig):
+            raise ValueError("Invalid paper config")
         ModelInputConfig(self.preprocessing, self.window, self.offset, self.sauvola_k)
         object.__setattr__(self, "requested_device", self.device)
         object.__setattr__(self, "requested_threads", self.threads)
@@ -100,10 +120,24 @@ class StraidrEngine:
             raise RuntimeError("AI 未安装，请先运行 setup_ai.bat 或 python setup_ai.py")
         return executable
 
+    @property
+    def policy(self):
+        return self.composition if self.composition is not None else CompositionConfig(self.threshold, self.mode)
+
+    @property
+    def inference_config(self):
+        return InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch,
+                               self.scale, self.interpolation, self.scale_window, self.halo_override,
+                               self.mirror, self.padding)
+
     def metadata(self):
         manifest = json.loads((STR_MANIFEST if self.name == "strnet2" else MANIFEST).read_text(encoding="utf-8"))
         return {"engine": self.name, "threshold": self.threshold, "mode": self.mode,
-                "tile": self.tile, "halo": tile_halo(self.tile, self.preset),
+                "composition": asdict(self.policy), "paper": asdict(self.paper),
+                "tile": self.tile, "halo": self.inference_config.halo,
+                "inference_options": self.inference_config.options(),
+                "effective_mirror": self.inference_config.effective_mirror,
+                "effective_padding": self.inference_config.effective_padding,
                 "preset": self.preset, "illumination": self.preprocessing == "normalize",
                 "preprocessing": self.preprocessing, "window": self.window, "offset": self.offset,
                 "sauvola_k": self.sauvola_k, "stitch": self.stitch,
@@ -117,12 +151,32 @@ class StraidrEngine:
     def run_with_progress(self, image, progress, cancel=None):
         check_cancel(cancel)
         validate_image(image)
+        config = self.inference_config
+        plan = plan_inference(image.shape[1], image.shape[0], config)
         python = self.python()
+        original_base = image
+        estimated_peak_host_bytes = plan.estimated_peak_bytes + (50*plan.base_width*plan.base_height if self.paper.border.enabled else 0)
+        if estimated_peak_host_bytes > MAX_ESTIMATED_BYTES:
+            raise ValueError("边缘诊断与推理的估算主机内存超过6 GiB，请降低尺寸")
+        paper_started = time.perf_counter()
+        prepared, actual_method, paper_report, border_diagnostics = prepare_document(image, self.paper, self.preprocessing, lambda: check_cancel(cancel))
+        paper_seconds = time.perf_counter() - paper_started
+        scale_started = time.perf_counter()
+        image = resize_rgb(prepared, plan.width, plan.height, config.interpolation)
+        scale_seconds = time.perf_counter() - scale_started
+        inference_original = image
+        scaled = (plan.width, plan.height) != (plan.base_width, plan.base_height)
         color_result = None
         if self.color is not None:
             if progress:
                 progress("color")
-            color_result = self.color.run(image)
+            if self.paper.android_color_guard:
+                detected = self.color.detect(image)
+                if int(np.count_nonzero(detected))*5 > detected.size*2:
+                    raise ValueError("彩笔掩膜覆盖超过40%")
+                color_result = self.color.repair(image, detected)
+            else:
+                color_result = self.color.run(image)
             image = color_result.image
             check_cancel(cancel)
         with tempfile.TemporaryDirectory(prefix="kitsunescan-ai-") as temp:
@@ -130,14 +184,18 @@ class StraidrEngine:
             metrics = Path(temp) / "performance.json"
             raw = Path(temp) / "ai_raw.png"
             score_path = Path(temp) / "score.npy"
-            model_input = preprocess(image, self.preprocessing, self.window, self.offset, self.sauvola_k) if self.preprocessing != "none" else None
+            window = effective_window(self.window, config.scale, config.scale_window)
+            model_input = preprocess(image, actual_method, self.window, self.offset, self.sauvola_k,
+                                     effective_window=window) if actual_method != "none" else None
             Image.fromarray(image).save(source)
             check_cancel(cancel)
             command = [str(python), "-B", "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
                        "--output", str(output), "--mask", str(mask), "--threshold", str(self.threshold),
-                       "--mode", self.mode, "--tile", str(self.tile), "--device", self.device,
+                       "--mode", self.mode if self.mode in ("masked", "full") else "full", "--tile", str(self.tile), "--device", self.device,
                        "--threads", str(self.threads), "--metrics", str(metrics),
                        "--raw-output", str(raw), "--score-output", str(score_path), "--preset", self.preset, "--model", self.name, "--stitch", self.stitch]
+            command += ["--halo", str(config.halo), "--mirror", config.effective_mirror,
+                        "--padding", config.effective_padding]
             if model_input is not None:
                 model_path = Path(temp) / "model_input.png"
                 Image.fromarray(model_input).save(model_path)
@@ -154,14 +212,41 @@ class StraidrEngine:
                                "score": np.load(score_path, allow_pickle=False)}
             if model_input is not None:
                 diagnostics["model_input"] = model_input
-            with Image.open(output) as out, Image.open(mask) as m:
-                ai_mask = np.array(m.convert("L"))
-                combined = ai_mask
-                if color_result is not None:
-                    diagnostics.update({"color_result": color_result.image, "color_mask": color_result.mask, "ai_mask": ai_mask})
-                    combined = np.maximum(ai_mask, color_result.mask)
-                    performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
-                return ErasureResult(np.array(out.convert("RGB")), combined, performance, diagnostics)
+            elif paper_report is not None:
+                diagnostics["model_input"] = image
+            # The main environment owns composition, including OpenCV spatial
+            # operations. The Paddle worker continues to support its old CLI.
+            evaluated = compose(image, diagnostics["ai_raw"], diagnostics["score"], self.policy,
+                                model_input=image if model_input is None else model_input,
+                                diagnostics=True, check_cancel=lambda: check_cancel(cancel))
+            diagnostics.update(evaluated.diagnostics)
+            diagnostics.update(border_diagnostics)
+            performance["quality_composition"] = evaluated.statistics
+            combined = evaluated.mask
+            if color_result is not None:
+                diagnostics.update({"color_result": color_result.image, "color_mask": color_result.mask,
+                                    "ai_mask": evaluated.diagnostics["ai_threshold_mask"]})
+                combined = np.maximum(combined, color_result.mask)
+                performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
+            if paper_report is not None:
+                performance["paper_analysis"] = paper_report
+                performance["paper_seconds"] = paper_seconds
+                performance["actual_model_input_method"] = actual_method
+                if paper_report["changed"]:
+                    diagnostics["paper_preprocessed"] = prepared
+                    diagnostics["paper_inference"] = inference_original
+            if scaled:
+                diagnostics["inference_original"] = resize_rgb(original_base, plan.width, plan.height, config.interpolation) if prepared is not original_base else inference_original
+                diagnostics["combined_inference_mask"] = combined
+            restore_started = time.perf_counter()
+            result = resize_rgb(evaluated.image, plan.base_width, plan.base_height, config.interpolation)
+            mask = resize_mask(combined, plan.base_width, plan.base_height)
+            performance.update({"scale_seconds": scale_seconds,
+                                "restore_seconds": time.perf_counter() - restore_started,
+                                "effective_window": window, "estimated_peak_host_bytes": estimated_peak_host_bytes,
+                                "base_width": plan.base_width, "base_height": plan.base_height,
+                                "inference_width": plan.width, "inference_height": plan.height})
+            return ErasureResult(result, mask, performance, diagnostics)
 
 
 def run_worker(command, progress=None, timeout=1800, cancel=None, env=None):

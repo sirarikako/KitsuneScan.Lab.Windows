@@ -29,8 +29,12 @@ def normalize_illumination(image):
     return np.rint(np.clip(image.astype(np.float32) * gain[..., None], 0, 255)).astype(np.uint8)
 
 
-def preprocess(image, method="none", window=51, offset=10, k=0.2):
+def preprocess(image, method="none", window=51, offset=10, k=0.2, *, effective_window=None):
     ModelInputConfig(method, window, offset, k)
+    if effective_window is not None:
+        if not 11 <= effective_window <= 379 or effective_window % 2 != 1:
+            raise ValueError("Invalid effective window")
+        window = effective_window
     if method == "none":
         return image
     if method == "normalize":

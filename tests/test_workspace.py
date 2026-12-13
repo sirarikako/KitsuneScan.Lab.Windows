@@ -99,6 +99,10 @@ def test_render_decodes_only_displayed_images(monkeypatch, tmp_path):
     from PIL import Image
     state = {"folder": str(tmp_path), "pages": ["page-001"],
              "policies": {"page-001": (0.5, "full")}}
+    import json
+    page = tmp_path / "page-001"
+    page.mkdir()
+    (page / "metadata.json").write_text(json.dumps({"artifact_contract": {"grids": {"BASE": {"width":10,"height":10}, "INFERENCE": {"width":10,"height":10}}}}))
     reads = []
     def read(path, name, *args):
         reads.append(name)
@@ -145,7 +149,7 @@ def test_preferences_roundtrip_and_only_whitelisted_keys(tmp_path):
     store.update({**changed, "api_key": "SECRET_A", "secret_key": "SECRET_B",
                   "cloud_consent": True, "files": ["/private/photo.png"],
                   "folder": "/private/results", "policies": {"page-001": [0.2, "masked"]}})
-    expected = {**changed, "experiment_methods": ["adaptive", "sauvola"]}
+    expected = {**DEFAULTS, **changed, "experiment_methods": ["adaptive", "sauvola"]}
     assert LabPreferences(path).load() == expected
     raw = path.read_text(encoding="utf-8")
     assert json.loads(raw) == expected
@@ -255,7 +259,7 @@ def test_build_loads_preferences_and_never_restores_cloud_consent(tmp_path, monk
     assert components["查看方式"].value == "wipe"
     assert components["确认将所选图片上传百度，了解可能扣费"].value is False
     sliders = [b for b in demo.blocks.values() if isinstance(b, gr.Slider)]
-    assert len(sliders) == 9
+    assert len(sliders) == 18
     assert all("lab-commit-slider" in b.elem_classes for b in sliders)
     monkeypatch.setattr(app, "gpu_validated", lambda *args: False)
     assert "不会自动降级" in app.environment_warning("strnet2", "gpu")
@@ -315,3 +319,52 @@ def test_threshold_rejects_invalid_input_without_mutating_state_or_disk(tmp_path
             assert result == (gr.skip(),) * 12
             assert state["policies"]["page-001"] == (0.3, "full")
             assert store.path.read_bytes() == before
+
+
+def test_p1_advanced_scope_and_persistence(tmp_path, monkeypatch):
+    import gradio as gr
+    from lab.preferences import LabPreferences, ADVANCED_DEFAULTS
+    store = LabPreferences(tmp_path / "prefs.json")
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001", "page-002"],
+             "policies": {"page-001": (.5, "hybrid"), "page-002": (.5, "masked")}}
+    monkeypatch.setattr(app, "workspace_render", lambda *args: (None,) * 6)
+    view = ("original", 50, 50, 1, "mask")
+    selection = app.page_key(state, "page-001")
+    fresh = app.scope_key(state, "page-001")
+    form = (.9, "morphological", 2, "both", "model_input")
+    output = app.apply_advanced(store, state, selection, fresh, .5, "full", ADVANCED_DEFAULTS, *form, *view)
+    assert app.page_composition(output[0], "page-001").dilation_radius == 2
+    assert app.page_composition(output[0], "page-002").dilation_radius == 0
+    assert store.load()["batch_advanced"] == ADVANCED_DEFAULTS
+    assert app.apply_advanced(store, state, selection, app.scope_key(state, "page-002"),
+                              .5, "full", ADVANCED_DEFAULTS, *form, *view) == (gr.skip(),) * 9
+    batch = app.apply_advanced(store, state, app.BATCH_SCOPE, app.scope_key(state, app.BATCH_SCOPE),
+                               .5, "hybrid", ADVANCED_DEFAULTS, *form, *view)
+    assert batch[0] == state
+    assert store.load()["batch_advanced"] == batch[1]
+    invalid = app.apply_advanced(store, state, selection, fresh, .5, "full", ADVANCED_DEFAULTS,
+                                 .1, "morphological", 2, "both", "model_input", *view)
+    assert invalid[:8] == (gr.skip(),) * 8
+    assert store.load()["batch_advanced"] == batch[1]
+
+
+def test_p2_advanced_current_page_and_next_batch(tmp_path, monkeypatch):
+    from lab.preferences import LabPreferences, ADVANCED_DEFAULTS
+    store = LabPreferences(tmp_path / "prefs.json")
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001"],
+             "policies": {"page-001": (.5, "full")}}
+    monkeypatch.setattr(app, "workspace_render", lambda *args: (None,) * 6)
+    form = (.8, "none", 0, "replacement_only", "legacy")
+    extra = {"residual_enabled": True, "residual_max_component_area": 123,
+             "noise_enabled": True, "noise_max_area": 10}
+    view = ("original", 50, 50, 1, "mask")
+    selection = app.page_key(state, "page-001")
+    result = app.apply_advanced(store, state, selection, app.scope_key(state,"page-001"),
+                                .5,"full",ADVANCED_DEFAULTS,*form,*view,extra=extra)
+    p = app.page_composition(result[0],"page-001")
+    assert p.residual_enabled and p.noise_enabled and p.residual_max_component_area == 123
+    assert store.load()["batch_advanced"] == ADVANCED_DEFAULTS
+    result = app.apply_advanced(store,state,app.BATCH_SCOPE,app.scope_key(state,app.BATCH_SCOPE),
+                                .5,"full",ADVANCED_DEFAULTS,*form,*view,extra=extra)
+    assert result[0] == state
+    assert store.load()["batch_advanced"]["noise_max_area"] == 10

@@ -13,11 +13,11 @@ IMPLEMENTED 只表示有代码，不代表 CI、跨端或实际画质已通过�
 | 阶段 | Android 参考/版本 | Windows 现状及目标 | 移植状态 | 算法/跨端/性能验证 |
 |---|---|---|---|---|
 | W0 配置、网格、快照及诊断 | QualityTuning.kt、OutputGrid.kt、ENGINE_DELIVERY.md rc5 | lab/pipeline_config.py、artifact_contract.py、experiment.py、recompose.py | IMPLEMENTED | 待本 PR CI；跨端、真实性能未测 |
-| W1 FULL/MASKED/HARD_ERASE/HYBRID、双阈值、椭圆扩张、墨迹统计 | QualityTuning.kt、QualityPostProcessor.kt，PR #24/#26/#29 | FULL/MASKED 已有；其余未移植，统一 apply_policy() 为扩展入口 | NOT_STARTED | 未测 |
-| W2 连接扩张、残留笔画、孤立噪点 | QualityPostProcessor.kt，PR #25 | 后处理需完整推理网格；不能对视窗先裁剪 | NOT_STARTED | 未测 |
-| W3 1/1.5/2/2.5×、插值、镜像、halo、padding、融合、输出还原 | InferenceScaleAdapter.kt、OutputGrid.kt、Tiles.kt、TileBlend.kt，rc5 | ai_worker.py 已有 fast/upstream、256/512/768/1024、crop/blend；保留历史融合，另建等价方式 | NOT_STARTED | 未测 |
-| W4 保色增强及状态分析 | ExperimentalImagePreprocessing.kt、ImageStateAnalyzer.kt、Preprocessing.kt，PR #31/#33/#35 | lab/preprocess.py 有独立 normalize 等七种方法；不覆盖 | NOT_STARTED | 未测 |
-| W5 V1/V2/V3 边缘清理、阴影补偿及诊断 | DocumentBorderCleanup.kt、BorderCleanupOptions.kt、BorderPaper.kt、BorderProfile.kt、BorderDiagnosticRaster.kt，PR #34/#35 | 独立边缘算法尚无 | NOT_STARTED | 未测 |
+| W1 FULL/MASKED/HARD_ERASE/HYBRID、双阈值、椭圆扩张、墨迹统计 | QualityTuning.kt、QualityPostProcessor.kt，PR #24/#26/#29 | FULL/MASKED 已有；其余未移植，统一 apply_policy() 为扩展入口 | IMPLEMENTED | W1 CI 49089870206: all five jobs passed at 0a84be1d; Android runtime comparison not performed |
+| W2 连接扩张、残留笔画、孤立噪点 | QualityPostProcessor.kt，PR #25 | 后处理完整推理网格；8邻域扩张、残留/噪点清理及有界缓存 | IMPLEMENTED | W2 stage CI 49090405346 passed all five jobs; no independent Android runtime execution |
+| W3 1/1.5/2/2.5×、插值、镜像、halo、padding、融合、输出还原 | InferenceScaleAdapter.kt、OutputGrid.kt、Tiles.kt、TileBlend.kt，rc5 | ai_worker.py 已有 fast/upstream、256/512/768/1024、crop/blend；保留历史融合，新增 rc5 权重融合及真实浮点实验 | IMPLEMENTED | W3 CI 49091122191 all five jobs passed at 258fbb75; Android runtime parity pending |
+| W4 保色增强及状态分析 | ExperimentalImagePreprocessing.kt、ImageStateAnalyzer.kt、Preprocessing.kt，PR #31/#33/#35 | lab/paper.py adds rc5 analyzer v2 and enhancement before scaling; historical methods retained | IMPLEMENTED | W4 CI 49096490297 all five jobs passed at f1edbcfe; cross-platform comparison pending |
+| W5 V1/V2/V3 边缘清理、阴影补偿及诊断 | DocumentBorderCleanup.kt、BorderCleanupOptions.kt、BorderPaper.kt、BorderProfile.kt、BorderDiagnosticRaster.kt，PR #34/#35 | V1 connected, V2 profiles, V3 boundary, paper estimates, shadow and diagnostics source port | IMPLEMENTED | W5 core CI 49096801717 all five jobs passed at 68ac401b; full integration CI tracked on PR #11; Android runtime parity pending |
 | W6 Android ZIP 导入及多参数扫描 | DiagnosticExport.kt、QualityTuning.kt | 已有 Windows ZIP 和 score.npy；增 score_f32le.bin 导入、完整性/安全限制、按推理身份去重 | NOT_STARTED | 未测 |
 | W7 ONNX CPU/CUDA | AndroidRestorationEngine、ENGINE_DELIVERY.md rc5 | 保留 Paddle STRAIDR/STRNet2，新增同 ONNX 模型对照、明确 EP | NOT_STARTED | 未测 |
 | W8 常驻 worker、session 复用、冷/热基准 | SessionCache.kt、RepeatBenchmark.kt | 保留独立子进程，新增可释放复用、分阶段耗时/内存/显存 | NOT_STARTED | 未测 |
@@ -40,3 +40,31 @@ IMPLEMENTED 只表示有代码，不代表 CI、跨端或实际画质已通过�
 W1–W8 按表分阶段。Android 等价配置以固定 SHA 的实际实现、参数、调用顺序、模型输入、底图及测试夹具为准。自由实验配置允许独立组合但必须记录实际参数。整数掩膜优先逐像素验证，浮点定义有依据的容差；不得用模糊容差隐藏错误。保持 Windows 双 Paddle 模型、独立彩笔、彩笔预擦除、百度显式授权对照、七种输入预处理、多页/多方案、分块和融合、参数记忆、同步比较、进度/取消/超时、PR #9 发布回滚与 ZIP 保留机制。禁止提交真实个人图片、模型权重和密钥。
 
 W0 不新增 P1/P2、倍率、增强、边缘、导入、ONNX、常驻 worker 或新依赖。验证覆盖现有 pytest、真实模型 CI（如实际运行）、浏览器工作台 CI；跨端真实模型/GPU/性能与用户画质验收必须另行记录，不能由合成测试代替。
+
+## W1 backend checkpoint (not stage acceptance)
+
+CompositionConfig now owns the P1 controls. The same compose() function is used by the worker's compatibility CLI, initial host-side composition, cached preview and cached export. Legacy FULL keeps the threshold mask; spatial output uses effective selected pixels, with separate diagnostic masks and unchanged changed.png semantics. Android-equivalent model-input base requires a proven cached model input. New diagnostics and ink counts are on INFERENCE; the immutable inference snapshot is not rewritten. No claim of Android runtime parity. The remaining W1 UI/persistence work and stage gate must be completed before W2.
+
+W1 UI checkpoint: the four output modes and advanced form are exposed. Advanced parameters apply to the selected page or next-batch scope, using the existing scope token. The next-batch options persist locally and are never written by a current-page edit. The original diagnosis viewer now includes P1 artifacts. W1 remains IN_PROGRESS pending CI and independent cross-platform verification.
+
+W1 stage CI 49089870206 completed with all five jobs successful at 0a84be1d. W2 backend checkpoint: constrained 8-neighbor frontiers, Chebyshev raw-AI-erased neighborhood, component area and ratio/mean evidence, residual before noise, immutable full-grid cache bounded to 512 MiB. W2 UI/persistence and stage CI pending; no independent Android runtime comparison yet.
+
+W2 UI checkpoint: all connected/residual/noise parameters exposed in the scoped advanced form and included in next-batch persistence. W1/W2 diagnostic previews follow the current policy; unavailable stages show no raster. W2 remains IN_PROGRESS pending stage CI and independent Android execution.
+
+## W3 reference correction
+
+Android rc5 TileBlend.kt, NativeBlend.kt and blend.cpp actually quantize RGB with Tiles.pixel (Float32 promoted to Double, ties-to-even) before weighted Float32 accumulation; final RGB is rounded again after normalization. Windows preserves crop/blend, adds android_blend (fixed margin 32, pre-quantization) and separate float_blend experimental mode (raw RGB until final quantization). Tile 768/1024 in those modes is a Windows extension. Old presets resolve to their original settings. Host multi-grid integration and UI pending.
+
+
+W3 host checkpoint: scale is applied to BASE before the optional color stage and model input preprocessing; score, AI raw and P1/P2 diagnostics remain INFERENCE, final RGB and aggregate mask restore to BASE (RGB selected interpolation, mask nearest exact). Schema 2 stores both mapping directions; schema 1 caches still normalize their historical config identity. Distinct-grid references cannot use a wipe. UI preserves old presets and exposes independent scale/window/halo/mirror/padding/fusion controls. Limits: 40 MP inference grid and 6 GiB estimated host image working set (excludes model/VRAM). Real scaled CPU smoke and synthetic immutable cache/export fixtures are included; CI and independent Android runtime comparison remain separate.
+
+W4: legacy mode remains default; explicit Android modes resolve AUTO conservatively, run RGB enhancement on BASE before scaling, color then Gaussian only when requested. Requested configuration and actual analysis are recorded separately. Android color mask guard is opt-in; Windows legacy behavior remains. New BASE/INFERENCE paper artifacts preserve immutable composition inputs. W5 border stage is not yet present. Cross-platform and actual image validation pending.
+
+W4 UI checkpoint: paper modes, ten enhancement settings, optional strict color guard, model-free state/reason preview, persisted controls and paper diagnostic images. Legacy is the default. CI and integrated tests pending.
+
+W5 core: V1/V2/V3 can be independently enabled, shadow is independent, paper confidence/paired raw-enhanced evidence, accepted/rejected/protected masks and per-side statistics are recorded on BASE. Noise is diagnostic-only, matching rc5. This is a Python source port and does not establish runtime parity; RGB diagnostic overlays use an opaque black background rather than Android's transparent sparse raster. Legacy defaults disable edge processing; edge changes are preserved in paper_preprocessed and paper_inference, while original is immutable. Estimated host image budget includes edge diagnostics.
+
+W5 UI checkpoint: all edge fields exposed in the paper stage, model-free previews include BASE diagnostics, report shows actual removal/protection/shadow counts and skip reasons, settings persist. All edge processing remains opt-in on Windows. Tests and final CI pending.
+
+
+W5 implementation checkpoint: independent detector regression fixtures (V1/V2/V3), paired warm-paper/shadow skip, model-free UI/persistence, scaled snapshot/recompose/export regression are included. Estimated image working-set reporting and admission checks both include the extra edge allowance (50 bytes per BASE pixel); this is an estimate, not a measured peak or a GPU budget. Android runtime pixel comparison, representative personal-image visual acceptance, and 12 MP host/GPU benchmarking remain unverified. W6–W8 are outside this PR.

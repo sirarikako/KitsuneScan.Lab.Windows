@@ -50,3 +50,20 @@ Gradio 仅监听本地回环地址，按页串行处理，失败页记录错误�
 ## W0：Android 回迁基础契约
 
 参见 [ANDROID_PARITY.md](ANDROID_PARITY.md)。配置验证、网格、诊断注册及本地不可变推理快照由独立模块维护；新 metadata 增量记录，历史字段及文件名保持兼容。现有 FULL/MASKED 共用合成入口，局部预览仍先裁剪，未来空间后处理必须全网格执行。此阶段不改变工作台布局、任务资格、取消边界、归档或发布逻辑。
+
+
+## W1 P1 backend checkpoint
+
+See ANDROID_PARITY.md. The host can pass an explicit CompositionConfig to StraidrEngine and cached composition; the worker CLI remains backward compatible and does not require OpenCV for its ordinary FULL/MASKED output. The existing workspace controls have not yet been expanded to expose all new options. Spatial previews evaluate the full inference grid before cropping. Initial and cached export record P1 diagnostics and ink counts, not accuracy or print-protection rates.
+
+The advanced P1 form is applied explicitly and scoped to the selected page or next batch. It exposes hard threshold, expansion mode/radius/target and model-input base. Low threshold is 0–1 in 0.05 increments. Invalid HYBRID threshold pairs are rejected. Initial diagnostics remain separately labeled from the current composition mask. Current page options are not persisted as future batch defaults.
+
+W2 backend: spatial evaluations use the full inference grid and raw AI evidence. Reuse immutable evaluations keyed by artifact identity and composition config for viewport, diagnostic and export; cache bounded to 512 MiB.
+
+W2 UI: connected expansion, residual and noise parameter groups independently expose their controls when active. Explicit Apply updates the current scope, not inference. P1/P2 diagnostic selection uses the current composition while historical diagnostic files remain unchanged.
+
+W3 worker checkpoint: Android rc5 fixed-32-margin Float32 band accumulates per-tile RGB quantized using Double ties-to-even; float_blend is a separate unquantized experiment. Existing crop/blend unchanged. InferenceConfig resolves legacy presets or explicit overrides; scale uses Kotlin positive rounding and explicit host pixel/memory budget.
+
+W4 adds an independent paper configuration and analyzer v2 before inference scaling. Legacy mode preserves all previous methods. Explicit Android modes override the legacy model-input method; AUTO only enhances RAW_LIKE, and UNCERTAIN is a skip. Paper and actual model input diagnostics are stored separately. Enhancement controls use the rc5 ranges; analysis thresholds are exported. Color guard is independently selectable.
+
+W5: independent border configuration in PaperConfig; BASE edge cleanup after paper enhancement and before inference scaling. V1, V2, V3, shadow, content guards, candidate-only noise diagnostic are independently selectable. All edge diagnostic images use BASE; opaque overlay preview. Cache recomposition never repeats edge preparation. No mutation of original data; preserve skip reasons and actual parameters.

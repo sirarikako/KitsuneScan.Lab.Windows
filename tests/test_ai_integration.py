@@ -172,3 +172,22 @@ def test_real_color_first_pipeline(tmp_path):
     assert np.array_equal(np.array(result), read("result"))
     assert np.array_equal(np.array(mask), read("mask"))
     assert rows[0]["performance"]["color_mask_pixels"] == int(np.count_nonzero(expected.mask))
+
+
+def test_real_scaled_android_fusion(tmp_path):
+    from lab.recompose import preview_cached
+    source = tmp_path / "scaled.png"
+    Image.new("RGB", (71, 47), "white").save(source)
+    device = os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu")
+    engine = StraidrEngine(tile=256, device=device, threads=2, scale=1.5,
+                           scale_window=True, preprocessing="adaptive",
+                           stitch="android_blend", halo_override=64, mirror="none", padding="edge")
+    folder, rows, _ = run_batch([source], engine, tmp_path / "runs")
+    assert rows[0]["status"] == "ok", rows
+    page = folder / "page-001"
+    assert np.load(page / "score.npy", allow_pickle=False).shape == (71, 107)
+    result, mask = preview_cached(page, .5, "masked")
+    assert result.size == mask.size == (71,47)
+    with Image.open(page/"result.png") as expected:
+        assert np.array_equal(result, expected)
+    print(f"Scaled rc5 fusion CPU/GPU smoke: {rows[0]['performance']}")
