@@ -179,6 +179,7 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
     inward=np.zeros((h,w),np.uint16)
     gain=np.ones((h,w),np.float32)
     bg=np.zeros((h,w),np.uint8)
+    shadow_color_veto=np.zeros((h,w),bool)
     profile_outline=np.zeros((h,w),np.uint8)
     profile_conf=np.zeros((h,w),np.uint8)
     boundary_outline=np.zeros((h,w),np.uint8)
@@ -253,6 +254,10 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
             view=strip(bg,side,depth)
             view[:]=np.where((view==0)|((sbg>0)&(sbg<view)),sbg,view)
             row["shadowWindows"]=count
+            if count and current is not original:
+                limit=24 if opts.protect_color else 42
+                raw_color=cast(raw[:,:depth],shadow_paper[1]) if opts.boundary_enabled else chroma(raw[:,:depth])
+                strip(shadow_color_veto,side,depth)[:]|=raw_color>=limit
         report["sides"].append(row)
     dynamic[corner>=2]|=OUTSIDE
     # Two independently accepted cores may corroborate a corner, not an unsupported whole edge.
@@ -275,6 +280,7 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
             block=inward[np.ix_(yy,xx)]
             inward[np.ix_(yy,xx)]=np.maximum(block,np.where(ok,depth,0))
     report["analysisMs"]=int((perf_counter()-start)*1000)
+    report["edgeAnalysisMs"]=report["analysisMs"]-report["paperAnalysisMs"]
     check_cancel()
     # Dynamic page ownership and original-image evidence veto precede pixel changes.
     legacy_candidate=legacy_flags&(CONNECTED|PROFILE)!=0
@@ -284,7 +290,7 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
     residual=dynamic&RESIDUAL!=0
     content=((dynamic&INK!=0)|((dynamic&PAGE!=0)&accept&~exterior&~residual)) if active_boundary else np.zeros((h,w),bool)
     owned=(exterior|residual)&~content if active_boundary else np.zeros((h,w),bool)
-    gain[(legacy_flags&(CONNECTED|PA)!=0)|(exterior|content if active_boundary else False)]=1
+    gain[(legacy_flags&(CONNECTED|PA)!=0)|(exterior|content if active_boundary else False)|shadow_color_veto]=1
     # Process rows in strips to avoid full-page float RGB copies.
     shadow_start=perf_counter()
     shadow=current.copy()
@@ -304,10 +310,10 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
         sl=slice(y,y+128);pixel=shadow[sl];fl=legacy_flags[sl]
         is_profile=(fl&PA!=0)&(fl&CA==0)
         colored=chroma(pixel)>=(24 if opts.protect_color else 42)
-        blocked=veto[sl]|(colored&~(is_profile&warm(pixel)))|content[sl]
+        blocked=veto[sl]|(accept[sl]&colored&~(is_profile&warm(pixel)))|content[sl]
         protected[sl]=legacy_candidate[sl]&~owned[sl]&blocked
         if can_remove:
-            allowed=legacy_candidate[sl]&accept[sl]&~blocked&~owned[sl]&(luma(pixel)<paper[0])
+            allowed=legacy_candidate[sl]&accept[sl]&~blocked&~owned[sl]&(luma(pixel)<luma(paper[1]))
             frac=np.maximum(smooth(inward[sl].astype(np.float32)/transition),smooth((threshold-luma(pixel))/24.))
             frac=np.where(allowed,np.where(is_profile,1,frac),0)
             mixed=np.floor(pixel.astype(np.float32)*(1-frac[...,None])+paper[1]*frac[...,None]+.5).clip(0,255).astype(np.uint8)
@@ -324,17 +330,21 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
                   residualRemoved=count(removed&owned&~exterior&residual),contentProtected=count(content),noiseCandidates=count(dynamic&NOISE))
     report["borderSkip"]="disabled" if not opts.remove_border else "unreliable_light_paper" if raw_paper is None else "unreliable_enhanced_paper" if paper is None else "no_border_candidates" if report["candidates"]==0 and report["exteriorPixels"]==0 else "no_safe_border_change" if report["removed"]==0 else None
     report["shadowSkip"]="disabled" if not opts.compensate_shadow else "unreliable_original_shadow_paper" if shadow_paper is None else "unreliable_enhanced_shadow_paper" if target is None else "no_reliable_shadow_gain" if report["shadowPixels"]==0 else None
+    diag_start=perf_counter()
     if diagnostics:
         def mask(a):return (a!=0).astype(np.uint8)*255
         def overlay(line,colors):
             out=np.zeros((h,w,3),np.uint8)
             for code,color in colors.items():out[line==code]=color
             return out
-        images.update(enhanced_before_border_cleanup=current,enhanced_after_border_cleanup=result,
-                      border_candidate_mask=mask(legacy_candidate),border_connected_candidate_mask=mask(legacy_flags&CONNECTED),
-                      border_profile_candidate_mask=mask(legacy_flags&PROFILE),border_rejected_mask=mask(rejected),
-                      border_protected_mask=mask(protected),border_cleanup_mask=mask(removed))
-        if opts.profile_enabled and can_remove:
+        if report["candidates"] or report["exteriorPixels"] or report["shadowPixels"]:
+            images.update(enhanced_before_border_cleanup=current,enhanced_after_border_cleanup=result)
+        if can_remove:
+            images.update(border_candidate_mask=mask(legacy_candidate),border_protected_mask=mask(protected),border_cleanup_mask=mask(removed))
+            if opts.profile_enabled:
+                images.update(border_connected_candidate_mask=mask(legacy_flags&CONNECTED),
+                              border_profile_candidate_mask=mask(legacy_flags&PROFILE),border_rejected_mask=mask(rejected))
+        if opts.profile_enabled and can_remove and report["profileCandidates"]:
             images.update(border_profile_overlay=overlay(profile_outline,{1:(255,165,34),2:(40,221,101)}),border_profile_confidence=profile_conf)
         if can_trace:
             if active_boundary:
@@ -346,8 +356,9 @@ def clean_edges(original,current,opts=BorderConfig(),check_cancel=lambda:None,di
                               edge_residual_cleanup_mask=mask(removed&owned&~exterior&residual))
             if opts.diagnose_noise:
                 images.update(edge_noise_candidate_mask=mask(dynamic&NOISE),edge_noise_removed_mask=np.zeros((h,w),np.uint8))
-        if can_shadow:
+        if can_shadow and report["shadowPixels"]:
             images.update(background_estimation=bg,edge_shadow_gain_map=np.where(shadow_mask,np.maximum(1,np.floor((gain-1)/.4*255+.5)),0).clip(0,255).astype(np.uint8),
                           edge_shadow_compensated=shadow)
+    report["diagnosticsMs"]=int((perf_counter()-diag_start)*1000)
     check_cancel()
     return (result if report["removed"] or report["shadowPixels"] else current),report,images
