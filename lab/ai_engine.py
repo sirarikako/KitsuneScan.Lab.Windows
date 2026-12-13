@@ -1,4 +1,4 @@
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field, replace
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,8 @@ from .engines import ColorEngine, ErasureResult, validate_image
 from .lifecycle import kill_worker_tree
 from .cancellation import check_cancel
 from .preprocess import normalize_illumination, preprocess, METHODS
+from .pipeline_config import CompositionConfig, InferenceConfig, ModelInputConfig
+from .artifact_contract import SCORE_SEMANTICS
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -64,22 +66,28 @@ class StraidrEngine:
     sauvola_k: float = 0.2
     stitch: str = "blend"
     color: ColorEngine | None = None
+    requested_device: str = field(init=False, repr=False, compare=False)
+    requested_threads: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if not 0 <= self.threshold <= 1 or self.mode not in ("masked", "full") or self.tile not in TILE_SIZES:
-            raise ValueError("Invalid AI options")
-        if self.device not in ("auto", "cpu", "gpu") or not 0 <= self.threads <= 256:
-            raise ValueError("Invalid device or threads")
-        if self.preset not in ("fast", "upstream"):
-            raise ValueError("Invalid inference preset")
-        if self.name not in ("straidr", "strnet2") or self.preprocessing not in METHODS or self.stitch not in ("crop", "blend"):
-            raise ValueError("Invalid model or quality options")
+        CompositionConfig(self.threshold, self.mode)
+        InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch)
+        ModelInputConfig(self.preprocessing, self.window, self.offset, self.sauvola_k)
+        object.__setattr__(self, "requested_device", self.device)
+        object.__setattr__(self, "requested_threads", self.threads)
         if self.illumination and self.preprocessing == "none":
             object.__setattr__(self, "preprocessing", "normalize")
         if self.device == "auto":
             ready = gpu_validated() if self.name == "straidr" else gpu_validated(self.name)
             object.__setattr__(self, "device", "gpu" if ready else "cpu")
         object.__setattr__(self, "threads", cpu_thread_count(self.threads))
+
+    def with_preprocessing(self, method):
+        # Keep the resolved device/thread count fixed across a comparison batch.
+        candidate = replace(self, preprocessing=method)
+        object.__setattr__(candidate, "requested_device", self.requested_device)
+        object.__setattr__(candidate, "requested_threads", self.requested_threads)
+        return candidate
 
     def python(self):
         if self.device == "gpu" and not (gpu_validated() if self.name == "straidr" else gpu_validated(self.name)):
@@ -100,7 +108,7 @@ class StraidrEngine:
                 "preprocessing": self.preprocessing, "window": self.window, "offset": self.offset,
                 "sauvola_k": self.sauvola_k, "stitch": self.stitch,
                 "color_preerase": asdict(self.color) if self.color is not None else None,
-                "mask_semantics": "handwriting_mean_direct_v2", "revision": REVISION,
+                "mask_semantics": SCORE_SEMANTICS, "revision": REVISION,
                 "weight_sha256": manifest["weight_sha256"], "device": self.device, "cpu_threads_requested": self.threads if self.device == "cpu" else None}
 
     def run(self, image):
