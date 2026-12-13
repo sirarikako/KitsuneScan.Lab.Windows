@@ -165,7 +165,15 @@ def preview_image(page: Path, name: str, x: float, y: float, zoom: float):
         raise ValueError("Unknown image")
     path = page / f"{name}.png"
     if not path.exists() and name in DIAGNOSTIC_IMAGES:
-        return None
+        if name == "model_input":
+            meta = json.loads((page / "metadata.json").read_text(encoding="utf-8")) if (page / "metadata.json").is_file() else {}
+            alias = (meta.get("artifact_contract") or {}).get("model_input")
+            if alias in ("inference_original.png", "color_result.png") and (page / alias).is_file():
+                path = page / alias
+            else:
+                return None
+        else:
+            return None
     with Image.open(path) as source:
         width, height = source.size
         cw, ch = max(1, round(width / zoom)), max(1, round(height / zoom))

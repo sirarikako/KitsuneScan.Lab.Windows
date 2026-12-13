@@ -20,7 +20,8 @@ from lab.experiment import preview, preview_image, run_batch, load_image
 from lab.preprocess import preprocess, resize_for_processing, METHODS
 from lab.recompose import preview_cached, export_cached
 from lab.preferences import LabPreferences, DEFAULTS, ADVANCED_DEFAULTS, valid_value
-from lab.pipeline_config import CompositionConfig
+from lab.pipeline_config import CompositionConfig, InferenceConfig
+from lab.grid import plan_inference, resize_rgb, effective_window
 from lab.postprocess import COMPOSITION_DIAGNOSTICS
 
 ADVANCED_CONTROL_COUNT = len(ADVANCED_DEFAULTS) + 1
@@ -56,7 +57,7 @@ def preview_input(files, max_edge, method, window, offset, k):
         return None
     try:
         image = resize_for_processing(load_image(Path(files[0])), int(max_edge))
-        out = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k)))
+        out = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k), effective_window=adjusted_window))
         out.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
         return out
     except Exception as exc:
@@ -83,20 +84,32 @@ def effective_methods(methods):
 
 
 def preview_stages(files, max_edge, engine_name, use_color, colors, strength, dilation,
-                   color_method, methods, window, offset, k):
+                   color_method, methods, window, offset, k, inference_scale='1',
+                   inference_interpolation='bicubic', inference_scale_window=False,
+                   halo_override=0, mirror='preset', padding='preset', tile=512, preset='fast', stitch='blend'):
     if not files or engine_name == "baidu-v2":
         return None, None, [], ""
     try:
         image = resize_for_processing(load_image(Path(files[0])), int(max_edge))
         color_mask, color_image = None, None
         status = ""
+        adjusted_window = int(window)
+        if engine_name in ("straidr", "strnet2"):
+            cfg = InferenceConfig(model=engine_name, tile=int(tile), preset=preset, stitch=stitch,
+                                  scale=float(inference_scale), interpolation=inference_interpolation,
+                                  scale_window=inference_scale_window, halo_override=int(halo_override) or None,
+                                  mirror=mirror, padding=padding)
+            plan = plan_inference(image.shape[1], image.shape[0], cfg)
+            status = f"BASE {plan.base_width}×{plan.base_height} → INFERENCE {plan.width}×{plan.height} · 主机图像内存估算 {plan.estimated_peak_bytes / 1024**2:.1f} MiB（不含模型）"
+            image = resize_rgb(image, plan.width, plan.height, cfg.interpolation)
+            adjusted_window = effective_window(int(window), cfg.scale, cfg.scale_window)
         if engine_name == "opencv" or use_color:
             color = make_color_engine(colors, strength, dilation, color_method)
             detected = color.detect(image)
             count = int(np.count_nonzero(detected))
             color_mask = Image.fromarray(detected)
             color_mask.thumbnail((1600, 1600), Image.Resampling.NEAREST)
-            status = f"彩笔候选像素：{count:,}（{count / detected.size:.3%}）"
+            status += f" · 彩笔候选像素：{count:,}（{count / detected.size:.3%}）"
             if count == 0:
                 status += " · 未识别到彩笔，可调整灵敏度或算法"
             try:
@@ -194,7 +207,7 @@ def progress_reporter(progress, notify=None):
     return report
 
 
-def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None, composition=None):
+def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None, composition=None, inference_options=None):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
@@ -212,7 +225,7 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
                 raise ValueError("图片数 × 预处理方案数不能超过20")
             color = make_color_engine(colors, strength, dilation, color_method) if use_color else None
             engine = StraidrEngine(float(threshold), mode, int(tile), name=engine_name, device=device, threads=int(threads), preset=preset,
-                                   preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color, composition=composition)
+                                   preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color, composition=composition, **(inference_options or {}))
             engine.python()
             pairs = [(path, engine.with_preprocessing(method)) for path in paths for method in chosen]
             paths = [path for path, _ in pairs]
@@ -359,6 +372,11 @@ def workspace_render(state, selected, reference, x, y, zoom, kind):
             notice = "当前引擎没有本地 AI 模型输入，显示处理前原图。"
     diagnostic = live_diagnostic if policy is not None and kind in COMPOSITION_DIAGNOSTICS else read(kind)
     pair, mismatch = comparison_pair(original, result)
+    if policy is not None:
+        meta = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
+        grids = (meta.get("artifact_contract") or {}).get("grids", {})
+        if reference in ("ai_raw", "model_input") and read(reference) is not None and grids.get("INFERENCE") != grids.get("BASE"):
+            pair, mismatch = None, "推理网格与 BASE 不同；保持各自网格，仅并排比较。"
     if policy is None:
         meta = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
         if meta.get("engine") == "baidu-v2":
@@ -774,7 +792,13 @@ def build_app(preferences_path=None):
                 tile = gr.Radio([("256（低内存）", 256), ("512", 512), ("768（实验）", 768), ("1024（实验）", 1024)], value=defaults["tile"], label="AI 分块")
                 preset = gr.Radio([("快速（单次推理）", "fast"), ("上游风格（镜像填充＋水平翻转）", "upstream")],
                                   value=defaults["preset"], label="AI 推理方式")
-                stitch = gr.Radio([("加权融合（默认）", "blend"), ("中心直接拼接", "crop")], value=defaults["stitch"], label="分块拼接")
+                stitch = gr.Radio([("加权融合（默认）", "blend"), ("中心直接拼接", "crop"), ("Android rc5 固定边缘融合", "android_blend"), ("浮点后量化实验", "float_blend")], value=defaults["stitch"], label="分块拼接")
+                inference_scale = gr.Radio(["1", "1.5", "2", "2.5"], value=defaults["inference_scale"], label="推理倍率（输出仍回到 BASE）")
+                inference_interpolation = gr.Radio(["bicubic", "lanczos4"], value=defaults["inference_interpolation"], label="推理缩放及输出恢复插值")
+                inference_scale_window = gr.Checkbox(value=defaults["inference_scale_window"], label="随倍率放大二值化窗口")
+                halo_override = gr.Dropdown([("跟随预设", 0), 64, 96, 106, 128, 192], value=defaults["halo_override"], label="Halo（必须小于 tile / 2）")
+                mirror = gr.Radio([("跟随预设", "preset"), ("关闭", "none"), ("水平翻转", "horizontal_flip")], value=defaults["mirror"], label="镜像增强")
+                padding = gr.Radio([("跟随预设", "preset"), ("边缘复制", "edge"), ("镜像", "reflect")], value=defaults["padding"], label="边缘填充")
             with gr.Accordion("05 运行环境", open=False, visible=defaults["engine_name"] in ("straidr", "strnet2")) as runtime_settings:
                 device = gr.Radio([("自动（已验证 GPU 优先）", "auto"), ("CPU", "cpu"), ("CUDA GPU", "gpu")],
                                   value=defaults["device"], label="AI 推理设备")
@@ -852,7 +876,7 @@ def build_app(preferences_path=None):
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
                 with gr.Accordion("诊断图与掩膜", open=False):
-                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input"),
+                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("推理网格原图", "inference_original"), ("推理网格合计 Mask", "combined_inference_mask"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input"),
                                      ("P1 阈值掩膜", "ai_threshold_mask"), ("有效修复掩膜", "ai_replacement_mask"),
                                      ("有效擦白掩膜", "ai_hard_erase_mask"), ("扩张掩膜", "ai_expanded_mask"),
                                      ("实际擦除墨迹", "actual_erased_mask"), ("新增墨迹", "added_ink_mask"),
@@ -881,7 +905,7 @@ def build_app(preferences_path=None):
             with gr.Tab("运行诊断"):
                 gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
-        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced]
+        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding]
         process_outputs = [pending, pending_archive, pending_table, pending_status]
         def progress_view():
             snapshot = runs.snapshot()
@@ -904,10 +928,15 @@ def build_app(preferences_path=None):
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
             try:
-                options = args[-1]
+                options = args[-7]
                 policy = CompositionConfig(args[7], args[8], **options) if args[1] in ("straidr", "strnet2") else None
-                return process(*args[:-1], progress=lambda *a, **kw: None,
-                               run_progress=runs, run_token=token, run_cancel=cancel, composition=policy)
+                scale, interpolation, scale_window, halo, mirror_value, padding_value = args[-6:]
+                inference_options = dict(scale=float(scale), interpolation=interpolation,
+                                         scale_window=scale_window, halo_override=int(halo) or None,
+                                         mirror=mirror_value, padding=padding_value)
+                return process(*args[:-7], progress=lambda *a, **kw: None,
+                               run_progress=runs, run_token=token, run_cancel=cancel, composition=policy,
+                               inference_options=inference_options)
             except Exception:
                 runs.finish(token, failed=True)
                 raise
@@ -945,11 +974,11 @@ def build_app(preferences_path=None):
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, experiment_settings, queue=False)
         # Empty experiment selection resets to the explicit no-preprocessing baseline.
         experiment_methods.input(lambda chosen: chosen or ["none"], experiment_methods, experiment_methods, queue=False)
-        inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k]
+        inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch]
         outputs = [color_mask, color_preview, input_preview, color_status]
         preview_btn.click(preview_stages, inputs, outputs, queue=False)
         experiment_preview.click(preview_experiment, [experiment_methods if control is methods else control for control in inputs], [experiment_gallery, experiment_status], queue=False)
-        for control in (files, max_edge, engine_name, use_color, colors, color_method, methods):
+        for control in (files, max_edge, engine_name, use_color, colors, color_method, methods, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch):
             control.change(preview_stages, inputs, outputs, queue=False)
         for control in (window, offset, k, strength, dilation):
             control.release(preview_stages, inputs, outputs, queue=False)
@@ -1039,7 +1068,7 @@ def build_app(preferences_path=None):
         for control in (x, y, zoom):
             control.release(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace", trigger_mode="always_last")
         preference_components = dict(zip(PREFERENCE_CONTROLS, [
-            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, device, threads, cloud_edges, cloud_orient, reference, comparison_mode, kind
+            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, device, threads, cloud_edges, cloud_orient, reference, comparison_mode, kind
         ]))
         def save_field(key):
             def save(value):
