@@ -1,5 +1,6 @@
 """Re-use immutable local inference artifacts without launching any model."""
 import json
+from dataclasses import asdict
 import shutil
 import time
 from pathlib import Path
@@ -10,20 +11,22 @@ import numpy as np
 from PIL import Image
 
 from .pipeline_config import CompositionConfig
-from .artifact_contract import SCORE_SEMANTICS, SCHEMA_VERSION
+from .artifact_contract import SCORE_SEMANTICS, SCHEMA_VERSION, REGISTRY
+from .postprocess import compose, validate_scores, P1_DIAGNOSTICS
 
 
-def apply_policy(image, restored, score, threshold, mode):
-    policy = CompositionConfig(threshold, mode)
-    mask = score >= policy.threshold
-    if policy.mode == "masked":
-        result = image.copy()
-        result[mask] = restored[mask]
-    elif policy.mode == "full":
-        result = restored
-    else:
-        raise ValueError("Unknown output mode")
-    return result, mask.astype(np.uint8) * 255
+def apply_policy(image, restored, score, threshold, mode, *, policy=None, model_input=None):
+    policy = _resolve_policy(threshold, mode, policy)
+    evaluated = compose(image, restored, score, policy, model_input=model_input)
+    return evaluated.image, evaluated.mask
+
+
+def _resolve_policy(threshold, mode, policy):
+    if policy is None:
+        return CompositionConfig(threshold, mode)
+    if not isinstance(policy, CompositionConfig) or policy.threshold != threshold or policy.mode != mode:
+        raise ValueError("Inconsistent composition parameters")
+    return policy
 
 
 def _score_signature(path):
@@ -36,8 +39,7 @@ def _validate_finite_score(path, signature):
     # Published pages are immutable. Revalidate when file identity changes;
     # retain only the successful check, not a full array or mmap.
     score = np.load(path, allow_pickle=False, mmap_mode="r")
-    if not all(np.isfinite(score[y:y + 256]).all() for y in range(0, score.shape[0], 256)):
-        raise ValueError("Invalid cached score values")
+    validate_scores(score)
     if _score_signature(path) != signature:
         raise ValueError("Cached score changed during validation")
 
@@ -86,10 +88,43 @@ def cached_inputs(page):
                 or snapshot.get("model_revision") != meta["parameters"].get("revision")
                 or snapshot.get("model") != meta.get("engine")):
             raise ValueError("Invalid inference snapshot identity")
+    _model_input_reference(page, meta, w, h)
     return meta, score
 
 
-def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
+def _model_input_reference(page, meta, width, height):
+    """Never invent a model input alias for a transformed or unknown input."""
+    parameters = meta.get("parameters", {})
+    legacy_base = "color_result.png" if parameters.get("color_preerase") else "original.png"
+    contract = meta.get("artifact_contract")
+    snapshot = meta.get("inference_snapshot")
+    declared = contract.get("model_input") if contract is not None else None
+    if snapshot is not None and snapshot.get("model_input") != declared:
+        raise ValueError("Inconsistent cached model input source")
+    if declared is not None and declared not in ("model_input.png", legacy_base):
+        raise ValueError("Invalid cached model input source")
+    method = parameters.get("preprocessing")
+    if (page / "model_input.png").is_file():
+        if declared is not None and declared != "model_input.png":
+            raise ValueError("Inconsistent cached model input artifact")
+        with Image.open(page / "model_input.png") as image:
+            if image.size != (width, height):
+                raise ValueError("Cached dimensions mismatch: model_input.png")
+        # Old snapshots without a recorded preprocessing method cannot prove provenance.
+        return "model_input.png" if method is not None or declared == "model_input.png" else None
+    if method == "none" and declared in (None, legacy_base):
+        return legacy_base
+    return None
+
+
+def _read_rgb(page, name, bounds=None):
+    with Image.open(page / name) as img:
+        rgb = img.convert("RGB")
+        return np.array(rgb if bounds is None else rgb.crop(bounds))
+
+
+def preview_cached(page, threshold, mode, x=50, y=50, zoom=1, *, policy=None):
+    policy = _resolve_policy(threshold, mode, policy)
     page = Path(page)
     meta, score = cached_inputs(page)
     h, w = score.shape
@@ -99,12 +134,18 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
     bounds = (left, top, left + cw, top + ch)
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
     base = "color_result.png" if color_enabled else "original.png"
-    with Image.open(page / base) as source, Image.open(page / "ai_raw.png") as raw:
-        if source.size != (w, h) or raw.size != (w, h):
-            raise ValueError("Cached dimensions mismatch")
-        original = np.array(source.convert("RGB").crop(bounds))
-        restored = np.array(raw.convert("RGB").crop(bounds))
-    result, mask = apply_policy(original, restored, score[top:top + ch, left:left + cw], threshold, mode)
+    model_name = _model_input_reference(page, meta, w, h)
+    # Spatial operations must see outside the visible viewport.
+    crop = None if policy.effective_radius else bounds
+    original = _read_rgb(page, base, crop)
+    restored = _read_rgb(page, "ai_raw.png", crop)
+    model_input = (original if model_name == base else _read_rgb(page, model_name, crop)) if model_name else None
+    evaluated = compose(original, restored, score if crop is None else score[top:top + ch, left:left + cw],
+                        policy, model_input=model_input)
+    result, mask = evaluated.image, evaluated.mask
+    if crop is None:
+        result = result[top:top + ch, left:left + cw]
+        mask = mask[top:top + ch, left:left + cw]
     if color_enabled:
         with Image.open(page / "color_mask.png") as color_mask:
             mask = np.maximum(mask, np.array(color_mask.convert("L").crop(bounds)))
@@ -114,7 +155,8 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
     return tuple(outputs)
 
 
-def export_cached(page, root, threshold, mode):
+def export_cached(page, root, threshold, mode, *, policy=None):
+    policy = _resolve_policy(threshold, mode, policy)
     started = time.perf_counter()
     page = Path(page)
     meta, score = cached_inputs(page)
@@ -125,8 +167,11 @@ def export_cached(page, root, threshold, mode):
         restored = np.array(raw.convert("RGB"))
     if original.shape != restored.shape or original.shape[:2] != score.shape:
         raise ValueError("Invalid cached inference artifacts")
-    result, mask = apply_policy(original, restored, score, threshold, mode)
-    ai_mask = mask.copy()
+    model_name = _model_input_reference(page, meta, score.shape[1], score.shape[0])
+    model_input = (original if model_name == base else _read_rgb(page, model_name)) if model_name else None
+    evaluated = compose(original, restored, score, policy, model_input=model_input, diagnostics=True)
+    result, mask = evaluated.image, evaluated.mask
+    ai_mask = evaluated.diagnostics["ai_threshold_mask"]
     if color_enabled:
         with Image.open(page / "color_mask.png") as color_mask:
             mask = np.maximum(mask, np.array(color_mask.convert("L")))
@@ -145,9 +190,20 @@ def export_cached(page, root, threshold, mode):
             Image.fromarray(ai_mask).save(dest / "ai_mask.png")
         meta["recomposed_from"] = f"{page.parent.name}/{page.name}"
         meta["original_inference_seconds"] = meta.get("original_inference_seconds", meta.get("seconds"))
-        meta["parameters"].update({"threshold": threshold, "mode": mode})
+        for name in P1_DIAGNOSTICS:
+            target = dest / f"{name}.png"
+            if name in evaluated.diagnostics:
+                Image.fromarray(evaluated.diagnostics[name]).save(target)
+            else:
+                target.unlink(missing_ok=True)
+        meta["parameters"].update({"threshold": threshold, "mode": mode, "composition": asdict(policy)})
         if "pipeline_config" in meta:
-            meta["pipeline_config"]["composition"] = {"threshold": threshold, "mode": mode}
+            meta["pipeline_config"]["composition"] = asdict(policy)
+        meta["performance"] = {**(meta.get("performance") or {}), "quality_composition": evaluated.statistics}
+        if "artifact_contract" in meta:
+            contract = meta["artifact_contract"]
+            contract["artifacts"] = [item for item in contract["artifacts"] if item["id"] not in P1_DIAGNOSTICS]
+            contract["artifacts"].extend(REGISTRY[name].describe(name in evaluated.diagnostics) for name in P1_DIAGNOSTICS)
         meta.update({"page": dest.name, "seconds": round(time.perf_counter() - started, 6),
                      "recomposed_without_inference": True, "mask_pixels": int(np.count_nonzero(mask)),
                      "changed_pixels": int(np.count_nonzero(changed))})

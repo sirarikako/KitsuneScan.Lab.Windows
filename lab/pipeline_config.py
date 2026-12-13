@@ -4,6 +4,8 @@ Keep the flat preference/worker API as an adapter. Only composition is
 independent of the immutable inference snapshot.
 """
 from dataclasses import asdict, dataclass
+import math
+from numbers import Real, Integral
 from .ai_config import TILE_SIZES, tile_halo
 
 METHODS = ("none", "normalize", "gray", "clahe", "otsu", "adaptive", "sauvola")
@@ -14,11 +16,45 @@ class CompositionConfig:
     threshold: float = 0.5
     mode: str = "masked"
 
+    hard_erase_threshold: float = 0.8
+    expansion_mode: str = "none"
+    dilation_radius: int = 0
+    expansion_target: str = "replacement_only"
+    base: str = "legacy"
+
     def __post_init__(self):
-        if not 0 <= self.threshold <= 1:
-            raise ValueError("Invalid threshold")
-        if self.mode not in ("masked", "full"):
+        for name in ("threshold", "hard_erase_threshold"):
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, Real)
+                    or not 0 <= value <= 1 or not math.isfinite(value)):
+                raise ValueError(f"Invalid {name}")
+        if self.mode not in ("masked", "full", "hard_erase", "hybrid"):
             raise ValueError("Unknown output mode")
+        if self.mode == "hybrid" and self.threshold > self.hard_erase_threshold:
+            raise ValueError("Hybrid thresholds out of order")
+        if self.expansion_mode not in ("none", "morphological"):
+            raise ValueError("Unknown expansion mode")
+        if (isinstance(self.dilation_radius, bool) or not isinstance(self.dilation_radius, Integral)
+                or not 0 <= self.dilation_radius <= 8):
+            raise ValueError("Invalid dilation radius")
+        if self.expansion_target not in ("replacement_only", "hard_erase_only", "both"):
+            raise ValueError("Unknown expansion target")
+        if self.base not in ("legacy", "model_input"):
+            raise ValueError("Unknown composition base")
+
+    @property
+    def effective_radius(self):
+        return int(self.dilation_radius) if self.mode != "full" and self.expansion_mode == "morphological" else 0
+
+    @classmethod
+    def from_parameters(cls, parameters):
+        options = parameters.get("composition")
+        if options is None:
+            return cls(parameters["threshold"], parameters["mode"])
+        policy = cls(**options)
+        if policy.threshold != parameters["threshold"] or policy.mode != parameters["mode"]:
+            raise ValueError("Inconsistent composition parameters")
+        return policy
 
 
 @dataclass(frozen=True)
@@ -110,7 +146,7 @@ class PipelineConfig:
             ModelInputConfig(parameters["preprocessing"], parameters["window"],
                              parameters["offset"], parameters["sauvola_k"]),
             inference,
-            CompositionConfig(parameters["threshold"], parameters["mode"]),
+            CompositionConfig.from_parameters(parameters),
             ColorPreeraseConfig.from_legacy(parameters.get("color_preerase")),
         )
 

@@ -23,6 +23,7 @@ from .cancellation import check_cancel
 from .preprocess import normalize_illumination, preprocess, METHODS
 from .pipeline_config import CompositionConfig, InferenceConfig, ModelInputConfig
 from .artifact_contract import SCORE_SEMANTICS
+from .postprocess import compose
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -66,11 +67,17 @@ class StraidrEngine:
     sauvola_k: float = 0.2
     stitch: str = "blend"
     color: ColorEngine | None = None
+    composition: CompositionConfig | None = None
     requested_device: str = field(init=False, repr=False, compare=False)
     requested_threads: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        CompositionConfig(self.threshold, self.mode)
+        if self.composition is not None:
+            if not isinstance(self.composition, CompositionConfig):
+                raise ValueError("Invalid composition")
+            object.__setattr__(self, "threshold", self.composition.threshold)
+            object.__setattr__(self, "mode", self.composition.mode)
+        CompositionConfig(self.threshold, self.mode) if self.composition is None else self.composition
         InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch)
         ModelInputConfig(self.preprocessing, self.window, self.offset, self.sauvola_k)
         object.__setattr__(self, "requested_device", self.device)
@@ -100,9 +107,14 @@ class StraidrEngine:
             raise RuntimeError("AI 未安装，请先运行 setup_ai.bat 或 python setup_ai.py")
         return executable
 
+    @property
+    def policy(self):
+        return self.composition if self.composition is not None else CompositionConfig(self.threshold, self.mode)
+
     def metadata(self):
         manifest = json.loads((STR_MANIFEST if self.name == "strnet2" else MANIFEST).read_text(encoding="utf-8"))
         return {"engine": self.name, "threshold": self.threshold, "mode": self.mode,
+                "composition": asdict(self.policy),
                 "tile": self.tile, "halo": tile_halo(self.tile, self.preset),
                 "preset": self.preset, "illumination": self.preprocessing == "normalize",
                 "preprocessing": self.preprocessing, "window": self.window, "offset": self.offset,
@@ -135,7 +147,7 @@ class StraidrEngine:
             check_cancel(cancel)
             command = [str(python), "-B", "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
                        "--output", str(output), "--mask", str(mask), "--threshold", str(self.threshold),
-                       "--mode", self.mode, "--tile", str(self.tile), "--device", self.device,
+                       "--mode", self.mode if self.mode in ("masked", "full") else "full", "--tile", str(self.tile), "--device", self.device,
                        "--threads", str(self.threads), "--metrics", str(metrics),
                        "--raw-output", str(raw), "--score-output", str(score_path), "--preset", self.preset, "--model", self.name, "--stitch", self.stitch]
             if model_input is not None:
@@ -154,14 +166,20 @@ class StraidrEngine:
                                "score": np.load(score_path, allow_pickle=False)}
             if model_input is not None:
                 diagnostics["model_input"] = model_input
-            with Image.open(output) as out, Image.open(mask) as m:
-                ai_mask = np.array(m.convert("L"))
-                combined = ai_mask
-                if color_result is not None:
-                    diagnostics.update({"color_result": color_result.image, "color_mask": color_result.mask, "ai_mask": ai_mask})
-                    combined = np.maximum(ai_mask, color_result.mask)
-                    performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
-                return ErasureResult(np.array(out.convert("RGB")), combined, performance, diagnostics)
+            # The main environment owns composition, including OpenCV spatial
+            # operations. The Paddle worker continues to support its old CLI.
+            evaluated = compose(image, diagnostics["ai_raw"], diagnostics["score"], self.policy,
+                                model_input=image if model_input is None else model_input,
+                                diagnostics=True, check_cancel=lambda: check_cancel(cancel))
+            diagnostics.update(evaluated.diagnostics)
+            performance["quality_composition"] = evaluated.statistics
+            combined = evaluated.mask
+            if color_result is not None:
+                diagnostics.update({"color_result": color_result.image, "color_mask": color_result.mask,
+                                    "ai_mask": evaluated.diagnostics["ai_threshold_mask"]})
+                combined = np.maximum(combined, color_result.mask)
+                performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
+            return ErasureResult(evaluated.image, combined, performance, diagnostics)
 
 
 def run_worker(command, progress=None, timeout=1800, cancel=None, env=None):

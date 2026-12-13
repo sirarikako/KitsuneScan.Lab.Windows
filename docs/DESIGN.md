@@ -50,3 +50,8 @@ Gradio 仅监听本地回环地址，按页串行处理，失败页记录错误�
 ## W0：Android 回迁基础契约
 
 参见 [ANDROID_PARITY.md](ANDROID_PARITY.md)。配置验证、网格、诊断注册及本地不可变推理快照由独立模块维护；新 metadata 增量记录，历史字段及文件名保持兼容。现有 FULL/MASKED 共用合成入口，局部预览仍先裁剪，未来空间后处理必须全网格执行。此阶段不改变工作台布局、任务资格、取消边界、归档或发布逻辑。
+
+
+## W1 P1 backend checkpoint
+
+See ANDROID_PARITY.md. The host can pass an explicit CompositionConfig to StraidrEngine and cached composition; the worker CLI remains backward compatible and does not require OpenCV for its ordinary FULL/MASKED output. The existing workspace controls have not yet been expanded to expose all new options. Spatial previews evaluate the full inference grid before cropping. Initial and cached export record P1 diagnostics and ink counts, not accuracy or print-protection rates.

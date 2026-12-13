@@ -66,6 +66,13 @@ REGISTRY = {
         Diagnostic("color_result", "彩笔预擦除结果", "color_preerase", "INFERENCE", "color_preerase_rgb"),
         Diagnostic("color_mask", "彩笔掩膜", "color_preerase", "INFERENCE", "color_selected_pixels", True, True, data_type="gray8"),
         Diagnostic("ai_mask", "AI 阈值掩膜", "composition", "INFERENCE", "score_threshold_pixels", True, True, data_type="gray8"),
+        Diagnostic("ai_threshold_mask", "AI 阈值掩膜", "composition", "INFERENCE", "score_threshold_pixels", True, True, data_type="gray8"),
+        Diagnostic("ai_replacement_mask", "AI 有效修复掩膜", "composition", "INFERENCE", "effective_replacement", True, True, data_type="gray8"),
+        Diagnostic("ai_hard_erase_mask", "AI 有效擦白掩膜", "composition", "INFERENCE", "effective_hard_erase", True, True, data_type="gray8"),
+        Diagnostic("ai_expanded_mask", "AI 扩张掩膜（含种子）", "composition", "INFERENCE", "expanded_targets_including_seeds", True, True, data_type="gray8"),
+        Diagnostic("actual_erased_mask", "实际擦除墨迹", "composition", "INFERENCE", "input_ink_to_nonink", True, True, data_type="gray8"),
+        Diagnostic("added_ink_mask", "新增墨迹", "composition", "INFERENCE", "input_nonink_to_ink", True, True, data_type="gray8"),
+        Diagnostic("composed_inference", "推理网格合成结果", "composition", "INFERENCE", "composed_rgb"),
         Diagnostic("api_input", "API 输入", "cloud", "CLOUD_INPUT", "uploaded_image"),
     )
 }

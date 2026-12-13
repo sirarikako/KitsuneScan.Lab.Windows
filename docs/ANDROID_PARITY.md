@@ -13,7 +13,7 @@ IMPLEMENTED 只表示有代码，不代表 CI、跨端或实际画质已通过�
 | 阶段 | Android 参考/版本 | Windows 现状及目标 | 移植状态 | 算法/跨端/性能验证 |
 |---|---|---|---|---|
 | W0 配置、网格、快照及诊断 | QualityTuning.kt、OutputGrid.kt、ENGINE_DELIVERY.md rc5 | lab/pipeline_config.py、artifact_contract.py、experiment.py、recompose.py | IMPLEMENTED | 待本 PR CI；跨端、真实性能未测 |
-| W1 FULL/MASKED/HARD_ERASE/HYBRID、双阈值、椭圆扩张、墨迹统计 | QualityTuning.kt、QualityPostProcessor.kt，PR #24/#26/#29 | FULL/MASKED 已有；其余未移植，统一 apply_policy() 为扩展入口 | NOT_STARTED | 未测 |
+| W1 FULL/MASKED/HARD_ERASE/HYBRID、双阈值、椭圆扩张、墨迹统计 | QualityTuning.kt、QualityPostProcessor.kt，PR #24/#26/#29 | FULL/MASKED 已有；其余未移植，统一 apply_policy() 为扩展入口 | IN_PROGRESS | P1 backend and synthetic fixtures added; UI/persistence and CI pending; Android runtime comparison not performed |
 | W2 连接扩张、残留笔画、孤立噪点 | QualityPostProcessor.kt，PR #25 | 后处理需完整推理网格；不能对视窗先裁剪 | NOT_STARTED | 未测 |
 | W3 1/1.5/2/2.5×、插值、镜像、halo、padding、融合、输出还原 | InferenceScaleAdapter.kt、OutputGrid.kt、Tiles.kt、TileBlend.kt，rc5 | ai_worker.py 已有 fast/upstream、256/512/768/1024、crop/blend；保留历史融合，另建等价方式 | NOT_STARTED | 未测 |
 | W4 保色增强及状态分析 | ExperimentalImagePreprocessing.kt、ImageStateAnalyzer.kt、Preprocessing.kt，PR #31/#33/#35 | lab/preprocess.py 有独立 normalize 等七种方法；不覆盖 | NOT_STARTED | 未测 |
@@ -40,3 +40,7 @@ IMPLEMENTED 只表示有代码，不代表 CI、跨端或实际画质已通过�
 W1–W8 按表分阶段。Android 等价配置以固定 SHA 的实际实现、参数、调用顺序、模型输入、底图及测试夹具为准。自由实验配置允许独立组合但必须记录实际参数。整数掩膜优先逐像素验证，浮点定义有依据的容差；不得用模糊容差隐藏错误。保持 Windows 双 Paddle 模型、独立彩笔、彩笔预擦除、百度显式授权对照、七种输入预处理、多页/多方案、分块和融合、参数记忆、同步比较、进度/取消/超时、PR #9 发布回滚与 ZIP 保留机制。禁止提交真实个人图片、模型权重和密钥。
 
 W0 不新增 P1/P2、倍率、增强、边缘、导入、ONNX、常驻 worker 或新依赖。验证覆盖现有 pytest、真实模型 CI（如实际运行）、浏览器工作台 CI；跨端真实模型/GPU/性能与用户画质验收必须另行记录，不能由合成测试代替。
+
+## W1 backend checkpoint (not stage acceptance)
+
+CompositionConfig now owns the P1 controls. The same compose() function is used by the worker's compatibility CLI, initial host-side composition, cached preview and cached export. Legacy FULL keeps the threshold mask; spatial output uses effective selected pixels, with separate diagnostic masks and unchanged changed.png semantics. Android-equivalent model-input base requires a proven cached model input. New diagnostics and ink counts are on INFERENCE; the immutable inference snapshot is not rewritten. No claim of Android runtime parity. The remaining W1 UI/persistence work and stage gate must be completed before W2.
