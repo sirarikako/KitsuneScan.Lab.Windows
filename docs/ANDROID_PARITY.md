@@ -15,7 +15,7 @@ IMPLEMENTED 只表示有代码，不代表 CI、跨端或实际画质已通过�
 | W0 配置、网格、快照及诊断 | QualityTuning.kt、OutputGrid.kt、ENGINE_DELIVERY.md rc5 | lab/pipeline_config.py、artifact_contract.py、experiment.py、recompose.py | IMPLEMENTED | 待本 PR CI；跨端、真实性能未测 |
 | W1 FULL/MASKED/HARD_ERASE/HYBRID、双阈值、椭圆扩张、墨迹统计 | QualityTuning.kt、QualityPostProcessor.kt，PR #24/#26/#29 | FULL/MASKED 已有；其余未移植，统一 apply_policy() 为扩展入口 | IMPLEMENTED | W1 CI 49089870206: all five jobs passed at 0a84be1d; Android runtime comparison not performed |
 | W2 连接扩张、残留笔画、孤立噪点 | QualityPostProcessor.kt，PR #25 | 后处理完整推理网格；8邻域扩张、残留/噪点清理及有界缓存 | IMPLEMENTED | W2 stage CI 49090405346 passed all five jobs; no independent Android runtime execution |
-| W3 1/1.5/2/2.5×、插值、镜像、halo、padding、融合、输出还原 | InferenceScaleAdapter.kt、OutputGrid.kt、Tiles.kt、TileBlend.kt，rc5 | ai_worker.py 已有 fast/upstream、256/512/768/1024、crop/blend；保留历史融合，新增 rc5 权重融合及真实浮点实验 | IN_PROGRESS | config and worker checkpoints; end-to-end grid integration pending |
+| W3 1/1.5/2/2.5×、插值、镜像、halo、padding、融合、输出还原 | InferenceScaleAdapter.kt、OutputGrid.kt、Tiles.kt、TileBlend.kt，rc5 | ai_worker.py 已有 fast/upstream、256/512/768/1024、crop/blend；保留历史融合，新增 rc5 权重融合及真实浮点实验 | IN_PROGRESS | host grid integration, UI and regression fixtures committed; stage CI pending |
 | W4 保色增强及状态分析 | ExperimentalImagePreprocessing.kt、ImageStateAnalyzer.kt、Preprocessing.kt，PR #31/#33/#35 | lab/preprocess.py 有独立 normalize 等七种方法；不覆盖 | NOT_STARTED | 未测 |
 | W5 V1/V2/V3 边缘清理、阴影补偿及诊断 | DocumentBorderCleanup.kt、BorderCleanupOptions.kt、BorderPaper.kt、BorderProfile.kt、BorderDiagnosticRaster.kt，PR #34/#35 | 独立边缘算法尚无 | NOT_STARTED | 未测 |
 | W6 Android ZIP 导入及多参数扫描 | DiagnosticExport.kt、QualityTuning.kt | 已有 Windows ZIP 和 score.npy；增 score_f32le.bin 导入、完整性/安全限制、按推理身份去重 | NOT_STARTED | 未测 |
@@ -54,3 +54,6 @@ W2 UI checkpoint: all connected/residual/noise parameters exposed in the scoped 
 ## W3 reference correction
 
 Android rc5 TileBlend.kt, NativeBlend.kt and blend.cpp actually quantize RGB with Tiles.pixel (Float32 promoted to Double, ties-to-even) before weighted Float32 accumulation; final RGB is rounded again after normalization. Windows preserves crop/blend, adds android_blend (fixed margin 32, pre-quantization) and separate float_blend experimental mode (raw RGB until final quantization). Tile 768/1024 in those modes is a Windows extension. Old presets resolve to their original settings. Host multi-grid integration and UI pending.
+
+
+W3 host checkpoint: scale is applied to BASE before the optional color stage and model input preprocessing; score, AI raw and P1/P2 diagnostics remain INFERENCE, final RGB and aggregate mask restore to BASE (RGB selected interpolation, mask nearest exact). Schema 2 stores both mapping directions; schema 1 caches still normalize their historical config identity. Distinct-grid references cannot use a wipe. UI preserves old presets and exposes independent scale/window/halo/mirror/padding/fusion controls. Limits: 40 MP inference grid and 6 GiB estimated host image working set (excludes model/VRAM). Real scaled CPU smoke and synthetic immutable cache/export fixtures are included; CI and independent Android runtime comparison remain separate.

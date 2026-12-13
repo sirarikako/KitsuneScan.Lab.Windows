@@ -219,7 +219,9 @@ def _full_evaluation(page, score, policy, base, model_name):
         arrays = {id(a): a for a in (evaluated.image, evaluated.mask, *evaluated.diagnostics.values())}
         size = sum(a.nbytes for a in arrays.values())
         if size > _SPATIAL_CACHE_LIMIT:
-            raise ValueError("Spatial composition exceeds cache memory budget")
+            # The cache bound is not an image-size limit. Avoid retaining a
+            # large entry rather than rejecting a valid processed page.
+            return evaluated, False
         while _spatial_cache and _spatial_bytes + size > _SPATIAL_CACHE_LIMIT:
             _spatial_bytes -= _spatial_cache.popitem(last=False)[1][1]
         for array in arrays.values():

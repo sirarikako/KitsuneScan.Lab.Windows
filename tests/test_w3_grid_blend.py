@@ -66,3 +66,72 @@ def test_band_matches_independent_full_grid(stitch,tile,halo):
     expected=np.rint(acc[...,:3]/acc[...,4,None]).clip(0,255).astype(np.uint8)
     assert np.array_equal(got,expected)
     assert np.array_equal(gs,acc[...,3]/acc[...,4])
+
+
+@pytest.mark.parametrize("factor,with_color", [(1.5, False), (2, True), (2.5, False)])
+def test_scaled_batch_cache_and_grid_contract(tmp_path, monkeypatch, factor, with_color):
+    import json
+    import zipfile
+    from pathlib import Path
+    from PIL import Image
+    from lab import ai_engine
+    from lab.ai_engine import StraidrEngine
+    from lab.engines import ColorEngine
+    from lab.experiment import run_batch
+    from lab.recompose import preview_cached, export_cached
+    from lab.preprocess import preprocess
+    image = np.full((23, 31, 3), 180, np.uint8)
+    image[3:5, 4:20] = (230, 30, 30)
+    source = tmp_path / "input.png"
+    Image.fromarray(image).save(source)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"weight_sha256": "f"*64}))
+    monkeypatch.setattr(ai_engine, "MANIFEST", manifest)
+    monkeypatch.setattr(StraidrEngine, "python", lambda self: Path("unused"))
+    calls = []
+    def worker(command, *args, **kwargs):
+        calls.append(command)
+        def path(flag):
+            return Path(command[command.index(flag)+1])
+        with Image.open(path("--input")) as im:
+            base = np.array(im)
+        with Image.open(path("--model-input")) as im:
+            model = np.array(im)
+        raw = 255-model
+        score = np.full(base.shape[:2], .3, np.float32)
+        score[2:9, 3:10] = .8
+        Image.fromarray(raw).save(path("--raw-output"))
+        np.save(path("--score-output"), score)
+        path("--metrics").write_text("{}")
+    monkeypatch.setattr(ai_engine, "run_worker", worker)
+    color = ColorEngine(colors=("red",)) if with_color else None
+    engine = StraidrEngine(scale=factor, interpolation="lanczos4", scale_window=True,
+                           tile=256, halo_override=96, mirror="horizontal_flip", padding="edge",
+                           color=color, preprocessing="adaptive", window=51, mode="masked")
+    folder, rows, _ = run_batch([source], engine, tmp_path / "runs")
+    assert rows[0]["status"] == "ok", rows
+    page = folder / "page-001"
+    def read(name):
+        with Image.open(page/(name+".png")) as im:
+            return np.array(im)
+    plan = plan_inference(31, 23, engine.inference_config)
+    assert rows[0]["artifact_contract"]["grids"]["INFERENCE"] == {"width": plan.width, "height": plan.height}
+    assert rows[0]["artifact_contract"]["grids"]["BASE"] == {"width": 31, "height": 23}
+    assert read("inference_original").shape[:2] == (plan.height, plan.width)
+    base = read("color_result") if color else read("inference_original")
+    model = preprocess(base, "adaptive", 51, 10, .2, effective_window=effective_window(51,factor,True))
+    assert np.array_equal(read("model_input"), model)
+    assert read("result").shape == image.shape
+    assert np.array_equal(read("result"), resize_rgb(read("composed_inference"), 31, 23, "lanczos4"))
+    assert np.array_equal(read("mask"), resize_mask(read("combined_inference_mask"),31,23))
+    assert np.array_equal(read("changed") > 0, np.any(image != read("result"), axis=2))
+    result, mask = preview_cached(page, .5, "masked")
+    assert np.array_equal(result, read("result"))
+    assert np.array_equal(mask, read("mask"))
+    archive = export_cached(page, tmp_path / "variants", .7, "hard_erase")
+    with zipfile.ZipFile(archive) as z:
+        summary = json.loads(z.read("summary.json"))[0]
+        assert summary["inference_snapshot"] == rows[0]["inference_snapshot"]
+        assert z.read("page-001/score.npy") == (page/"score.npy").read_bytes()
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("--halo")+1] == "96"
