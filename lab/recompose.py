@@ -8,15 +8,17 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 
+from .pipeline_config import CompositionConfig
+from .artifact_contract import SCORE_SEMANTICS
+
 
 def apply_policy(image, restored, score, threshold, mode):
-    if not 0 <= threshold <= 1:
-        raise ValueError("Invalid threshold")
-    mask = score >= threshold
-    if mode == "masked":
+    policy = CompositionConfig(threshold, mode)
+    mask = score >= policy.threshold
+    if policy.mode == "masked":
         result = image.copy()
         result[mask] = restored[mask]
-    elif mode == "full":
+    elif policy.mode == "full":
         result = restored
     else:
         raise ValueError("Unknown output mode")
@@ -26,15 +28,36 @@ def apply_policy(image, restored, score, threshold, mode):
 def cached_inputs(page):
     page = Path(page)
     meta = json.loads((page / "metadata.json").read_text(encoding="utf-8"))
-    if meta.get("parameters", {}).get("mask_semantics") != "handwriting_mean_direct_v2":
+    if meta.get("parameters", {}).get("mask_semantics") != SCORE_SEMANTICS:
         raise ValueError("该结果没有兼容的 AI 识别分数，请重新推理")
     score = np.load(page / "score.npy", allow_pickle=False, mmap_mode="r")
     if score.ndim != 2 or score.dtype != np.float32:
         raise ValueError("Invalid cached score")
+    h, w = score.shape
+    if not h or not w or h * w > 40_000_000:
+        raise ValueError("Invalid cached score dimensions")
+    if not all(np.isfinite(score[y:y + 256]).all() for y in range(0, h, 256)):
+        raise ValueError("Invalid cached score values")
+    color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
+    required = ["original.png", "ai_raw.png"]
+    if color_enabled:
+        required += ["color_result.png", "color_mask.png"]
+    for name in required:
+        with Image.open(page / name) as image:
+            if image.size != (w, h):
+                raise ValueError(f"Cached dimensions mismatch: {name}")
+    contract = meta.get("artifact_contract")
+    if contract is not None:
+        if contract.get("schema_version") != 1 or contract.get("grids", {}).get("INFERENCE") != {"width": w, "height": h}:
+            raise ValueError("Invalid cached grid contract")
+        expected = "color_result.png" if color_enabled else "original.png"
+        if contract.get("composition_base") != expected:
+            raise ValueError("Invalid cached composition base")
     return meta, score
 
 
 def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
+    page = Path(page)
     meta, score = cached_inputs(page)
     h, w = score.shape
     cw, ch = max(1, round(w / zoom)), max(1, round(h / zoom))
@@ -60,13 +83,14 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
 
 def export_cached(page, root, threshold, mode):
     started = time.perf_counter()
+    page = Path(page)
     meta, score = cached_inputs(page)
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
     base = "color_result.png" if color_enabled else "original.png"
     with Image.open(page / base) as source, Image.open(page / "ai_raw.png") as raw:
         original = np.array(source.convert("RGB"))
         restored = np.array(raw.convert("RGB"))
-    if original.shape != restored.shape or original.shape[:2] != score.shape or not np.isfinite(score).all():
+    if original.shape != restored.shape or original.shape[:2] != score.shape:
         raise ValueError("Invalid cached inference artifacts")
     result, mask = apply_policy(original, restored, score, threshold, mode)
     ai_mask = mask.copy()
@@ -89,6 +113,8 @@ def export_cached(page, root, threshold, mode):
         meta["recomposed_from"] = f"{page.parent.name}/{page.name}"
         meta["original_inference_seconds"] = meta.get("original_inference_seconds", meta.get("seconds"))
         meta["parameters"].update({"threshold": threshold, "mode": mode})
+        if "pipeline_config" in meta:
+            meta["pipeline_config"]["composition"] = {"threshold": threshold, "mode": mode}
         meta.update({"page": dest.name, "seconds": round(time.perf_counter() - started, 6),
                      "recomposed_without_inference": True, "mask_pixels": int(np.count_nonzero(mask)),
                      "changed_pixels": int(np.count_nonzero(changed))})
