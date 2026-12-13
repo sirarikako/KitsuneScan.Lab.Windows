@@ -22,17 +22,31 @@ from lab.recompose import preview_cached, export_cached
 from lab.preferences import LabPreferences, DEFAULTS, ADVANCED_DEFAULTS, valid_value
 from lab.pipeline_config import CompositionConfig, InferenceConfig
 from lab.grid import plan_inference, resize_rgb, effective_window
-from lab.paper import PaperConfig, EnhancementConfig, prepare_paper
+from lab.paper import PaperConfig, EnhancementConfig, prepare_document
+from lab.border_options import BorderConfig
+from lab.artifact_contract import REGISTRY, BORDER_DIAGNOSTICS
+from lab.preferences import BORDER_DEFAULTS
+from lab.grid import MAX_ESTIMATED_BYTES
 
 PAPER_KEYS = ("paper_mode", "android_color_guard", *asdict(EnhancementConfig()).keys())
+BORDER_KEYS = tuple(BORDER_DEFAULTS)
+DOCUMENT_KEYS = (*PAPER_KEYS,*BORDER_KEYS)
 
 def paper_config(values):
-    options = dict(zip(PAPER_KEYS[2:], values[2:]))
+    if len(values) not in (len(PAPER_KEYS),len(DOCUMENT_KEYS)):
+        raise ValueError("Invalid paper parameter count")
+    options = dict(zip(PAPER_KEYS[2:], values[2:len(PAPER_KEYS)]))
     for key in ("background_edge","closing_kernel","smoothing_kernel","sigma_divisor"):
         if int(options[key]) != options[key]:
             raise ValueError("Expected integer "+key)
         options[key] = int(options[key])
-    return PaperConfig(values[0], EnhancementConfig(**options), values[1])
+    edge = dict(zip((k[7:] for k in BORDER_KEYS),values[len(PAPER_KEYS):]))
+    for key in ("dark_threshold","transition_pixels","max_gap","max_inset","smoothing_radius","minimum_confidence"):
+        if key in edge:
+            if int(edge[key]) != edge[key]:raise ValueError("Expected integer "+key)
+            edge[key] = int(edge[key])
+    if edge.get("minimum_confidence")==0:edge["minimum_confidence"]=None
+    return PaperConfig(values[0], EnhancementConfig(**options), values[1], BorderConfig(**edge))
 from lab.postprocess import COMPOSITION_DIAGNOSTICS
 
 ADVANCED_CONTROL_COUNT = len(ADVANCED_DEFAULTS) + 1
@@ -105,6 +119,7 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
         color_mask, color_image = None, None
         status = ""
         adjusted_window = int(window)
+        previews = []
         if engine_name in ("straidr", "strnet2"):
             cfg = InferenceConfig(model=engine_name, tile=int(tile), preset=preset, stitch=stitch,
                                   scale=float(inference_scale), interpolation=inference_interpolation,
@@ -115,11 +130,22 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
             paper = paper_config(paper_values) if paper_values else PaperConfig()
             if paper.mode != "legacy" and len(effective_methods(methods))>1:
                 raise ValueError("Android 纸张模式覆盖旧模型输入算法；多算法对比请选择历史模式")
-            image, actual_method, report = prepare_paper(image, paper, effective_methods(methods)[0])
+            if paper.border.enabled and plan.estimated_peak_bytes + 50*plan.base_width*plan.base_height > MAX_ESTIMATED_BYTES:
+                raise ValueError("边缘诊断与推理的估算主机内存超过6 GiB，请降低尺寸")
+            image, actual_method, report, edge_images = prepare_document(image, paper, effective_methods(methods)[0])
+            for name, array in edge_images.items():
+                raster = Image.fromarray(array)
+                raster.thumbnail((1200,1200), Image.Resampling.NEAREST if REGISTRY[name].nearest else Image.Resampling.LANCZOS)
+                previews.append((raster,REGISTRY[name].label+" (BASE)"))
             if report is not None:
                 analysis = report["analysis"]
                 status += " · " + analysis["state"] + " / " + report["actual"] + " · " + ", ".join(analysis["reasons"])
-                methods = actual_method
+                if paper.mode != "legacy":
+                    methods = actual_method
+                if "border" in report:
+                    edge = report["border"]
+                    status += f" · 边缘清理 {edge['removed']:,} px / 保护 {edge['protected']:,} px / 阴影 {edge['shadowPixels']:,} px"
+                    status += " · " + ", ".join(str(edge[k]) for k in ("borderSkip","shadowSkip") if edge.get(k))
             image = resize_rgb(image, plan.width, plan.height, cfg.interpolation)
             adjusted_window = effective_window(int(window), cfg.scale, cfg.scale_window)
         if engine_name == "opencv" or use_color:
@@ -138,8 +164,7 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
                 color_image = Image.fromarray(image)
                 color_image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             except ValueError as exc:
-                return color_mask, None, [], status + " · " + str(exc)
-        previews = []
+                return color_mask, None, previews, status + " · " + str(exc)
         if engine_name != "opencv":
             labels = {value: label for label, value in PREPROCESS_CHOICES}
             for method in effective_methods(methods):
@@ -813,6 +838,33 @@ def build_app(preferences_path=None):
                             ("amount",0,1.5,.01,"锐化量"),("black_clip",0,.4,.01,"黑点"),
                             ("white_clip",.7,1,.01,"白点"),("gamma",.5,3,.01,"Gamma")):
                             paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label,elem_classes=["lab-commit-slider"]))
+                    with gr.Accordion("W5 边缘清理与阴影补偿", open=False):
+                        border_fields = {}
+                        edge_labels = {
+                            "remove_border":"去除边缘背景/黑边", "compensate_shadow":"阴影补偿", "strength":"清理强度",
+                            "search_percent":"V1/V2 搜索宽度 (%)","dark_threshold":"暗边阈值","transition_pixels":"过渡像素（千像素短边）",
+                            "protect_strokes":"保护笔画","protect_color":"保护彩色内容","connected":"V1 连通边缘",
+                            "profile_enabled":"V2 边缘轮廓","adaptive_luma":"V2 自适应亮度","max_gap":"V2 最大间隙",
+                            "max_inset":"V2 最大内移","smoothing_radius":"V2 平滑半径","minimum_confidence":"V2 最低置信度（0=随强度）",
+                            "boundary_enabled":"V3 动态纸边","max_search_percent":"V3 最大搜索宽度 (%)",
+                            "cleanup_residual":"V3 白底残留清理","diagnose_noise":"边缘噪点诊断（不实际擦除）"}
+                        for key,value in BORDER_DEFAULTS.items():
+                            field=key[7:]
+                            label=edge_labels[field]
+                            if type(value) is bool:
+                                component=gr.Checkbox(value=defaults[key],label=label)
+                            elif field=="strength":
+                                component=gr.Radio([("保守","conservative"),("平衡","balanced"),("强","strong")],value=defaults[key],label=label)
+                            elif field=="minimum_confidence":
+                                component=gr.Dropdown([("跟随强度",0),*[(str(i),i) for i in range(55,96)]],value=defaults[key],label=label)
+                            else:
+                                limits={"search_percent":(.5,5,.1),"max_search_percent":(2,8,.1),"dark_threshold":(30,200,1),
+                                        "transition_pixels":(1,10,1),"max_gap":(0,16,1),"max_inset":(0,8,1),"smoothing_radius":(1,12,1)}
+                                lo,hi,step=limits[field]
+                                component=gr.Number(value=defaults[key],minimum=lo,maximum=hi,step=step,label=label)
+                            border_fields[key]=component
+                        gr.Markdown("V1/V2/V3 可独立组合。先在预览观察保护掩膜、候选与实际清理；噪点仅诊断。")
+                    document_fields = [*paper_fields,*border_fields.values()]
                 with gr.Column(visible=defaults["engine_name"] == "opencv" or (defaults["engine_name"] in ("straidr", "strnet2") and defaults["use_color"])) as color_settings:
                     with gr.Row():
                         colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=defaults["colors"], label="擦除颜色")
@@ -920,7 +972,7 @@ def build_app(preferences_path=None):
                                      ("有效擦白掩膜", "ai_hard_erase_mask"), ("扩张掩膜", "ai_expanded_mask"),
                                      ("实际擦除墨迹", "actual_erased_mask"), ("新增墨迹", "added_ink_mask"),
                                      ("当前推理网格合成", "composed_inference"), ("当前残留清理掩膜", "residual_cleanup_mask"),
-                                     ("当前噪点清理掩膜", "noise_cleanup_mask")], value=defaults["kind"], label="运行诊断（P1/P2 随当前合成改变，其余为初始结果）")
+                                     ("当前噪点清理掩膜", "noise_cleanup_mask"), *[(REGISTRY[name].label,name) for name in BORDER_DIAGNOSTICS]], value=defaults["kind"], label="运行诊断（P1/P2 随当前合成改变，其余为初始结果）")
                     with gr.Row():
                         mask = gr.Image(label="所选诊断图", interactive=False, format="png")
                         current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
@@ -944,7 +996,7 @@ def build_app(preferences_path=None):
             with gr.Tab("运行诊断"):
                 gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
-        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, *paper_fields]
+        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, *document_fields]
         process_outputs = [pending, pending_archive, pending_table, pending_status]
         def progress_view():
             snapshot = runs.snapshot()
@@ -967,8 +1019,8 @@ def build_app(preferences_path=None):
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
             try:
-                paper = paper_config(args[-len(PAPER_KEYS):])
-                args = args[:-len(PAPER_KEYS)]
+                paper = paper_config(args[-len(DOCUMENT_KEYS):])
+                args = args[:-len(DOCUMENT_KEYS)]
                 options = args[-7]
                 policy = CompositionConfig(args[7], args[8], **options) if args[1] in ("straidr", "strnet2") else None
                 scale, interpolation, scale_window, halo, mirror_value, padding_value = args[-6:]
@@ -1015,11 +1067,11 @@ def build_app(preferences_path=None):
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, experiment_settings, queue=False)
         # Empty experiment selection resets to the explicit no-preprocessing baseline.
         experiment_methods.input(lambda chosen: chosen or ["none"], experiment_methods, experiment_methods, queue=False)
-        inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch, *paper_fields]
+        inputs = [files, max_edge, engine_name, use_color, colors, strength, dilation, color_method, methods, window, offset, k, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch, *document_fields]
         outputs = [color_mask, color_preview, input_preview, color_status]
         preview_btn.click(preview_stages, inputs, outputs, queue=False)
         experiment_preview.click(preview_experiment, [experiment_methods if control is methods else control for control in inputs], [experiment_gallery, experiment_status], queue=False)
-        for control in (files, max_edge, engine_name, use_color, colors, color_method, methods, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch, paper_fields[0], paper_fields[1], paper_fields[5]):
+        for control in (files, max_edge, engine_name, use_color, colors, color_method, methods, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, tile, preset, stitch, paper_fields[0], paper_fields[1], paper_fields[5], *border_fields.values()):
             control.change(preview_stages, inputs, outputs, queue=False)
         for control in (window, offset, k, strength, dilation, *[c for i,c in enumerate(paper_fields) if i not in (0,1,5)]):
             control.release(preview_stages, inputs, outputs, queue=False)
@@ -1109,7 +1161,7 @@ def build_app(preferences_path=None):
         for control in (x, y, zoom):
             control.release(render_scoped, [state, page, recalled_scope, *view_inputs], [original, result, mask, current_mask, wipe, comparison_notice], concurrency_id="workspace", trigger_mode="always_last")
         preference_components = dict(zip(PREFERENCE_CONTROLS, [
-            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, device, threads, cloud_edges, cloud_orient, *paper_fields, reference, comparison_mode, kind
+            engine_name, max_edge, use_color, colors, color_method, strength, dilation, methods, experiment_methods, window, offset, k, tile, preset, stitch, inference_scale, inference_interpolation, inference_scale_window, halo_override, mirror, padding, device, threads, cloud_edges, cloud_orient, *document_fields, reference, comparison_mode, kind
         ]))
         def save_field(key):
             def save(value):

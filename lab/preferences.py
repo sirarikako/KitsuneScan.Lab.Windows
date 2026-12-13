@@ -9,6 +9,11 @@ from pathlib import Path
 
 from .preprocess import METHODS
 from .pipeline_config import CompositionConfig
+from .border_options import BorderConfig
+from .artifact_contract import BORDER_DIAGNOSTICS
+from dataclasses import asdict
+
+BORDER_DEFAULTS = {f'border_{k}': (0 if v is None else v) for k,v in asdict(BorderConfig()).items()}
 
 ADVANCED_DEFAULTS = {"hard_erase_threshold": 0.8, "expansion_mode": "none",
                      "dilation_radius": 0, "expansion_target": "replacement_only", "base": "legacy",
@@ -45,6 +50,7 @@ DEFAULTS = {
     "paper_mode": "legacy", "android_color_guard": False,
     "background_edge": 320, "closing_kernel": 17, "smoothing_kernel": 21, "sharpen": True,
     "minimum_sigma": .8, "sigma_divisor": 1600, "amount": .7, "black_clip": .16, "white_clip": .91, "gamma": 1.65,
+    **BORDER_DEFAULTS,
     "reference": "model_input", "comparison_mode": "side", "kind": "mask",
 }
 
@@ -54,6 +60,8 @@ _CHOICES = {
     "color_method": ("combined", "hsv", "rgb", "lab", "local"),
     "methods": METHODS,
     "paper_mode": ("legacy","none","auto","color_enhancement","gaussian_binary"),
+    "border_strength": ("conservative","balanced","strong"),
+    "border_minimum_confidence": (0,*range(55,96)),
     "tile": (256, 512, 768, 1024),
     "preset": ("fast", "upstream"), "stitch": ("blend", "crop", "android_blend", "float_blend"),
     "inference_scale": ("1", "1.5", "2", "2.5"), "inference_interpolation": ("bicubic", "lanczos4"),
@@ -67,11 +75,14 @@ _CHOICES = {
     "kind": ("mask", "changed", "score", "ai_raw", "model_input",
              "color_mask", "color_result", "ai_mask", "api_input", "inference_original", "combined_inference_mask", "paper_preprocessed", "paper_inference",
              "ai_threshold_mask", "ai_replacement_mask", "ai_hard_erase_mask", "ai_expanded_mask",
-             "actual_erased_mask", "added_ink_mask", "composed_inference", "residual_cleanup_mask", "noise_cleanup_mask"),
+             "actual_erased_mask", "added_ink_mask", "composed_inference", "residual_cleanup_mask", "noise_cleanup_mask", *BORDER_DIAGNOSTICS),
 }
 _RANGES = {
     "strength": (0, 100, 1), "dilation": (0, 3, 1),
     "window": (11, 151, 2), "offset": (0, 30, 1),
+    "border_search_percent": (.5,5,.1), "border_max_search_percent": (2,8,.1),
+    "border_dark_threshold": (30,200,1), "border_transition_pixels": (1,10,1),
+    "border_max_gap": (0,16,1), "border_max_inset": (0,8,1), "border_smoothing_radius": (1,12,1),
     "background_edge": (160,640,1), "closing_kernel": (3,41,2), "smoothing_kernel": (3,51,2),
     "minimum_sigma": (.3,2,.01), "sigma_divisor": (800,3200,1), "amount": (0,1.5,.01),
     "black_clip": (0,.4,.01), "white_clip": (.7,1,.01), "gamma": (.5,3,.01),
