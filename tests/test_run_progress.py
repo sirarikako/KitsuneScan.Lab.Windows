@@ -227,7 +227,7 @@ def test_gradio_publication_postprocessing_failure_releases_run(tmp_path, monkey
         return token
 
     def publish_batch(token):
-        return asyncio.run(runs_demo.process_api(publish, [token, None, None, None, None, None, None, *view], state=session))
+        return asyncio.run(runs_demo.process_api(publish, [token, None, None, None, None, None, None, *view, None], state=session))
 
     a, archive_a = batch("A", "red")
     first = ready(a, archive_a)
@@ -275,7 +275,7 @@ def test_gradio_publication_postprocessing_failure_releases_run(tmp_path, monkey
     # Use the actual queued event handlers and old browser page/scope, not
     # just a state dictionary assertion. Gradio must accept the old dropdown.
     selected = page_key(a, a["pages"][1])
-    selected_result = asyncio.run(runs_demo.process_api(select, [None, selected, None, None, *view], state=session))
+    selected_result = asyncio.run(runs_demo.process_api(select, [None, selected, None, None, *view, None], state=session))
     recalled = selected_result["data"][-1]
     assert recalled == scope_key(a, a["pages"][1])
     zoom_result = asyncio.run(runs_demo.process_api(render, [None, selected, recalled, "original", 50, 50, 2, "mask"], state=session))

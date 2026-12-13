@@ -3,7 +3,7 @@ import json
 import math
 import time
 import threading
-from dataclasses import replace
+from dataclasses import replace, asdict
 from copy import deepcopy
 from PIL import Image
 from pathlib import Path
@@ -19,7 +19,9 @@ from lab.lifecycle import cleanup_instances
 from lab.experiment import preview, preview_image, run_batch, load_image
 from lab.preprocess import preprocess, resize_for_processing, METHODS
 from lab.recompose import preview_cached, export_cached
-from lab.preferences import LabPreferences, DEFAULTS, valid_value
+from lab.preferences import LabPreferences, DEFAULTS, ADVANCED_DEFAULTS, valid_value
+from lab.pipeline_config import CompositionConfig
+from lab.postprocess import P1_DIAGNOSTICS
 from lab.run_progress import RunProgress, progress_html, duration
 
 ROOT = Path(__file__).resolve().parent / "results"
@@ -190,7 +192,7 @@ def progress_reporter(progress, notify=None):
     return report
 
 
-def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None):
+def process(files, engine_name, use_color, colors, strength, dilation, color_method, threshold, mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, progress=gr.Progress(), *, run_progress=None, run_token=None, run_cancel=None, composition=None):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
@@ -208,7 +210,7 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
                 raise ValueError("图片数 × 预处理方案数不能超过20")
             color = make_color_engine(colors, strength, dilation, color_method) if use_color else None
             engine = StraidrEngine(float(threshold), mode, int(tile), name=engine_name, device=device, threads=int(threads), preset=preset,
-                                   preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color)
+                                   preprocessing=chosen[0], window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch, color=color, composition=composition)
             engine.python()
             pairs = [(path, engine.with_preprocessing(method)) for path in paths for method in chosen]
             paths = [path for path, _ in pairs]
@@ -238,6 +240,11 @@ def process(files, engine_name, use_color, colors, strength, dilation, color_met
         r["page"]: (float(r["parameters"]["threshold"]), r["parameters"]["mode"])
         for r in rows if r["status"] == "ok" and r.get("parameters", {}).get("mask_semantics") == "handwriting_mean_direct_v2"
     }}
+    state["advanced_policies"] = {
+        r["page"]: {k: v for k, v in asdict(CompositionConfig.from_parameters(r["parameters"])).items()
+                    if k in ADVANCED_DEFAULTS}
+        for r in rows if r["page"] in state["policies"]
+    }
     table = [[r["page"], r["source_name"], r["status"], (r.get("performance") or {}).get("device", r.get("engine", "")),
               (r.get("parameters") or {}).get("preprocessing", ""),
               "开启" if (r.get("parameters") or {}).get("color_preerase") else "—", r.get("seconds"), (r.get("performance") or {}).get("model_load_seconds"), (r.get("performance") or {}).get("inference_seconds"),
@@ -263,6 +270,26 @@ def preview_experiment(*args):
 
 def workspace_policy(state, selected):
     return (state or {}).get("policies", {}).get(selected)
+
+
+def page_composition(state, selected, batch_threshold=None, batch_mode=None, batch_advanced=None):
+    if selected == BATCH_SCOPE or not selected:
+        return CompositionConfig(batch_threshold, batch_mode, **(batch_advanced or {}))
+    current = workspace_policy(state, selected)
+    if current is None:
+        return None
+    return CompositionConfig(*current, **(state.get("advanced_policies", {}).get(selected) or {}))
+
+
+def advanced_controls(policy, editable):
+    values = asdict(policy or CompositionConfig())
+    spatial = editable and values["mode"] != "full"
+    return (gr.update(value=values["hard_erase_threshold"], interactive=editable and values["mode"] == "hybrid"),
+            gr.update(value=values["expansion_mode"], interactive=spatial),
+            gr.update(value=values["dilation_radius"], interactive=spatial),
+            gr.update(value=values["expansion_target"], interactive=spatial and values["mode"] == "hybrid"),
+            gr.update(value=values["base"], interactive=editable),
+            gr.update(interactive=editable))
 
 
 def comparison_pair(left, right):
@@ -294,7 +321,11 @@ def workspace_render(state, selected, reference, x, y, zoom, kind):
         if original is None:
             original = read("original")
             notice = "所选基准未生成，当前显示处理前原图。"
-        result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom)
+        if selected in state.get("advanced_policies", {}):
+            result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom,
+                                                  policy=page_composition(state, selected))
+        else:
+            result, current_mask = preview_cached(path, policy[0], policy[1], x, y, zoom)
     else:
         original, result = read("original"), read("result")
         if reference != "original":
@@ -337,6 +368,12 @@ def workspace_save(state, selected):
     policy = workspace_policy(state, selected)
     if policy is None:
         raise gr.Error("请选择支持重新合成的 AI 结果页")
+    if selected in state.get("advanced_policies", {}):
+        try:
+            return str(export_cached(selected_page(state, selected), ROOT, *policy,
+                                     policy=page_composition(state, selected)))
+        except Exception as exc:
+            raise gr.Error(str(exc)) from exc
     return save_variant(state, selected, policy[0], policy[1])
 
 
@@ -369,21 +406,24 @@ def skipped(count):
     return tuple(gr.skip() for _ in range(count))
 
 
-def workspace_select_ui(state, selection, batch_threshold, batch_mode, reference, x, y, zoom, kind):
+def workspace_select_ui(state, selection, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced=None):
     selected = decode_page(state, selection)
     if selected is None:
-        return skipped(12)
-    return (*workspace_select(state, selected, batch_threshold, batch_mode, reference, x, y, zoom, kind),
-            scope_key(state, selected))
+        return skipped(12 if batch_advanced is None else 18)
+    outputs = workspace_select(state, selected, batch_threshold, batch_mode, reference, x, y, zoom, kind)
+    if batch_advanced is not None:
+        policy = page_composition(state, selected, batch_threshold, batch_mode, batch_advanced)
+        outputs = (*outputs, *advanced_controls(policy, policy is not None))
+    return (*outputs, scope_key(state, selected))
 
 
-def commit_batch(pending, archive, table, status, batch_threshold, batch_mode, reference, x, y, zoom, kind):
+def commit_batch(pending, archive, table, status, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced=None):
     pages = pending["pages"]
     selected = pages[0] if pages else BATCH_SCOPE
     key = page_key(pending, selected)
     choices = [("下次批量执行", BATCH_SCOPE)] + [(p, page_key(pending, p)) for p in pages]
     return (pending, gr.update(choices=choices, value=key), archive, table, status,
-            *workspace_select_ui(pending, key, batch_threshold, batch_mode, reference, x, y, zoom, kind))
+            *workspace_select_ui(pending, key, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced))
 
 
 def adjust_field(state, selection, recalled, batch_threshold, batch_mode, value, field, reference, x, y, zoom, kind):
@@ -395,15 +435,20 @@ def adjust_field(state, selection, recalled, batch_threshold, batch_mode, value,
         return skipped(11)
     threshold, mode = current
     if field == "mode":
-        if value not in ("masked", "full"):
+        if value not in ("masked", "full", "hard_erase", "hybrid"):
             return skipped(11)
         mode = value
     elif field == "threshold":
-        if value is None or not 0.05 <= float(value) <= 0.95:
+        if value is None or not 0 <= float(value) <= 1:
             return skipped(11)
         threshold = float(value)
     if (threshold, mode) == current:
         return skipped(11)
+    if selected != BATCH_SCOPE:
+        try:
+            replace(page_composition(state, selected), threshold=threshold, mode=mode)
+        except ValueError:
+            return skipped(11)
     return workspace_adjust(state, selected, batch_threshold, batch_mode, mode, threshold, reference, x, y, zoom, kind)
 
 
@@ -456,7 +501,7 @@ SLIDER_KEYBOARD_JS = """
 
 # This order also defines the UI callback output contract; batch defaults
 # are server-side state, not the values currently shown for a result page.
-PREFERENCE_CONTROLS = tuple(key for key in DEFAULTS if key not in ("batch_mode", "batch_threshold"))
+PREFERENCE_CONTROLS = tuple(key for key in DEFAULTS if key not in ("batch_mode", "batch_threshold", "batch_advanced"))
 
 
 def environment_warning(engine_name, device):
@@ -500,23 +545,31 @@ def persist_preference(store, key, value):
 
 
 def adjust_with_preferences(store, field, state, selection, recalled,
-                            batch_threshold, batch_mode, value, reference, x, y, zoom, kind):
+                            batch_threshold, batch_mode, value, reference, x, y, zoom, kind,
+                            batch_advanced=None):
     # Canonicalize number-box input with the same strict range/step rule as the store.
     if field == "mode":
         key = "batch_mode"
-        if type(value) is not str or value not in ("full", "masked"):
+        if type(value) is not str or value not in ("full", "masked", "hard_erase", "hybrid"):
             return (*skipped(11), gr.skip())
         canonical = valid_value(key, value)
     elif field == "threshold":
         key = "batch_threshold"
         # Check type and bounds before normalization (valid_value falls back on invalid input).
-        if type(value) not in (int, float) or not 0.05 <= value <= 0.95:
+        if type(value) not in (int, float) or not 0 <= value <= 1:
             return (*skipped(11), gr.skip())
         canonical = valid_value(key, value)
         if not math.isclose(value, canonical, abs_tol=1e-8, rel_tol=0):
             return (*skipped(11), gr.skip())
     else:
         return (*skipped(11), gr.skip())
+    if scope_matches(state, selection, recalled):
+        current = page_composition(state, decode_page(state, selection), batch_threshold, batch_mode, batch_advanced)
+        if current is not None:
+            try:
+                replace(current, **{field: canonical})
+            except ValueError:
+                return (*skipped(11), "双阈值必须满足低阈值 ≤ 高阈值；当前参数未改变。")
     result = adjust_field(state, selection, recalled, batch_threshold, batch_mode, canonical,
                           field, reference, x, y, zoom, kind)
     # Only a successfully accepted edit of the next-batch defaults persists.
@@ -535,6 +588,30 @@ WORKSPACE_CSS = """
 .lab-progress-item { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #lab-zoom-toolbar { overflow: visible; }
 """
+
+
+def apply_advanced(store, state, selection, recalled, batch_threshold, batch_mode,
+                   batch_advanced, hard, expansion, radius, target, base, reference, x, y, zoom, kind):
+    """Validate and apply one complete advanced form to its original scope."""
+    if not scope_matches(state, selection, recalled):
+        return skipped(9)
+    selected = decode_page(state, selection)
+    current = page_composition(state, selected, batch_threshold, batch_mode, batch_advanced)
+    if current is None:
+        return skipped(9)
+    try:
+        if type(radius) not in (int, float) or not math.isfinite(radius) or int(radius) != radius:
+            raise ValueError("扩张半径必须是整数")
+        candidate = replace(current, hard_erase_threshold=hard, expansion_mode=expansion,
+                            dilation_radius=int(radius), expansion_target=target, base=base)
+        advanced = {k: v for k, v in asdict(candidate).items() if k in ADVANCED_DEFAULTS}
+        if selected == BATCH_SCOPE:
+            return (state, advanced, *skipped(6), persist_preference(store, "batch_advanced", advanced))
+        updated = {**state, "advanced_policies": {**state.get("advanced_policies", {}), selected: advanced}}
+        images = workspace_render(updated, selected, reference, x, y, zoom, kind)
+        return (updated, batch_advanced, *images, "已应用当前页高级合成参数（未重新推理）")
+    except (ValueError, OSError, TypeError) as exc:
+        return (*skipped(8), f"高级参数未应用：{exc}")
 
 
 def reset_view(state, selection, recalled, reference, kind):
@@ -622,6 +699,7 @@ def build_app(preferences_path=None):
         recalled_scope = gr.Textbox(value=scope_key(None, BATCH_SCOPE), visible=False)
         batch_threshold = gr.State(defaults["batch_threshold"])
         batch_mode = gr.State(defaults["batch_mode"])
+        batch_advanced = gr.State(defaults["batch_advanced"])
         with gr.Sidebar(open=True, width=380):
             with gr.Accordion("01 图片与模型", open=True):
                 files = gr.File(label="选择图片（最多 20 张）", file_count="multiple", file_types=["image"], type="filepath")
@@ -696,13 +774,33 @@ def build_app(preferences_path=None):
                 comparison_notice = gr.Markdown("")
                 with gr.Group():
                     scope_label = gr.Markdown("合成参数将用于下次批量执行。")
-                    mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value=defaults["batch_mode"], label="AI 输出模式")
-                    threshold = gr.Slider(0.05, 0.95, value=defaults["batch_threshold"], step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）", elem_classes=["lab-commit-slider"])
+                    mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full"), ("强制擦白", "hard_erase"), ("混合双阈值", "hybrid")], value=defaults["batch_mode"], label="AI 输出模式")
+                    threshold = gr.Slider(0, 1, value=defaults["batch_threshold"], step=0.05, label="手写分数阈值（非概率；FULL 仅影响诊断 Mask）", elem_classes=["lab-commit-slider"])
+                    with gr.Accordion("高级合成参数（应用到当前作用对象）", open=False):
+                        advanced = defaults["batch_advanced"]
+                        hard = gr.Number(value=advanced["hard_erase_threshold"], minimum=0, maximum=1,
+                                         label="强制擦白高阈值（HYBRID）", interactive=defaults["batch_mode"] == "hybrid")
+                        expansion = gr.Radio([("无", "none"), ("椭圆核扩张", "morphological")],
+                                             value=advanced["expansion_mode"], label="AI 掩膜扩张",
+                                             interactive=defaults["batch_mode"] != "full")
+                        radius = gr.Number(value=advanced["dilation_radius"], precision=0, minimum=0, maximum=8,
+                                           label="扩张半径（推理像素；椭圆模式）", interactive=defaults["batch_mode"] != "full")
+                        target = gr.Radio([("仅修复", "replacement_only"), ("仅擦白", "hard_erase_only"), ("两者", "both")],
+                                          value=advanced["expansion_target"], label="混合模式扩张目标",
+                                          interactive=defaults["batch_mode"] == "hybrid")
+                        base = gr.Radio([("Windows 历史底图", "legacy"), ("实际模型输入（Android 等价底图）", "model_input")],
+                                        value=advanced["base"], label="合成底图")
+                        advanced_apply = gr.Button("应用高级参数")
+                        gr.Markdown("先选择输出模式；高级参数点击应用后生效。FULL 忽略底图和扩张，单一修复/擦白模式忽略扩张目标。")
                     variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）", interactive=False)
                     variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
                 archive = gr.File(label="下载初始批量结果 ZIP（不含后续单页合成）", interactive=False)
                 with gr.Accordion("诊断图与掩膜", open=False):
-                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input")], value=defaults["kind"], label="初始运行诊断图（不随重合成改变）")
+                    kind = gr.Radio([("合计识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input"), ("彩笔 Mask", "color_mask"), ("彩笔擦除结果", "color_result"), ("AI 独立 Mask", "ai_mask"), ("百度实际上传图", "api_input"),
+                                     ("P1 阈值掩膜", "ai_threshold_mask"), ("有效修复掩膜", "ai_replacement_mask"),
+                                     ("有效擦白掩膜", "ai_hard_erase_mask"), ("扩张掩膜", "ai_expanded_mask"),
+                                     ("实际擦除墨迹", "actual_erased_mask"), ("新增墨迹", "added_ink_mask"),
+                                     ("初始推理网格合成", "composed_inference")], value=defaults["kind"], label="初始运行诊断图（不随重合成改变）")
                     with gr.Row():
                         mask = gr.Image(label="初始运行诊断图", interactive=False, format="png")
                         current_mask = gr.Image(label="当前合成 Mask（合计识别）", interactive=False, format="png")
@@ -726,7 +824,7 @@ def build_app(preferences_path=None):
             with gr.Tab("运行诊断"):
                 gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
                 gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
-        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent]
+        process_inputs = [files, engine_name, use_color, colors, strength, dilation, color_method, batch_threshold, batch_mode, tile, device, threads, max_edge, preset, methods, window, offset, k, stitch, x, y, zoom, kind, api_key, secret_key, cloud_edges, cloud_orient, cloud_consent, batch_advanced]
         process_outputs = [pending, pending_archive, pending_table, pending_status]
         def progress_view():
             snapshot = runs.snapshot()
@@ -749,8 +847,10 @@ def build_app(preferences_path=None):
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
             try:
-                return process(*args, progress=lambda *a, **kw: None,
-                               run_progress=runs, run_token=token, run_cancel=cancel)
+                options = args[-1]
+                policy = CompositionConfig(args[7], args[8], **options) if args[1] in ("straidr", "strnet2") else None
+                return process(*args[:-1], progress=lambda *a, **kw: None,
+                               run_progress=runs, run_token=token, run_cancel=cancel, composition=policy)
             except Exception:
                 runs.finish(token, failed=True)
                 raise
@@ -798,10 +898,11 @@ def build_app(preferences_path=None):
             control.release(preview_stages, inputs, outputs, queue=False)
         comparison_mode.change(lambda value: (gr.update(visible=value == "side"), gr.update(visible=value == "wipe")),
                               comparison_mode, [side_views, wipe], concurrency_id="workspace", show_progress="hidden")
-        workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind]
-        workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip, recalled_scope]
+        advanced_outputs = [hard, expansion, radius, target, base, advanced_apply]
+        workspace_inputs = [state, page, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced]
+        workspace_outputs = [mode, threshold, scope_label, variant_save, original, result, mask, current_mask, wipe, comparison_notice, variant_zip, *advanced_outputs, recalled_scope]
         # Heavy inference produces pending data; only the serial workspace queue publishes a new batch.
-        commit_inputs = [pending, pending_archive, pending_table, pending_status, batch_threshold, batch_mode, reference, x, y, zoom, kind]
+        commit_inputs = [pending, pending_archive, pending_table, pending_status, batch_threshold, batch_mode, reference, x, y, zoom, kind, batch_advanced]
         commit_outputs = [state, page, archive, table, status, *workspace_outputs]
         def publish_run(token, *args):
             return commit_batch(*args)
@@ -814,14 +915,41 @@ def build_app(preferences_path=None):
         policy_prefix = [state, page, recalled_scope, batch_threshold, batch_mode]
         view_inputs = [reference, x, y, zoom, kind]
         policy_outputs = [state, batch_threshold, batch_mode, scope_label, original, result, mask, current_mask, wipe, comparison_notice, variant_zip]
+        def persisted(field, *args):
+            output = adjust_with_preferences(store, field, *args)
+            state_value, selection, recalled, low, output_mode, value, *rest = args
+            options = rest[-1]
+            if not scope_matches(state_value, selection, recalled):
+                return (*output, *skipped(8))
+            selected = decode_page(state_value, selection)
+            if isinstance(output[0], dict) and "__type__" not in output[0]:
+                state_value = output[0]
+            if not isinstance(output[1], dict):
+                low = output[1]
+            if not isinstance(output[2], dict):
+                output_mode = output[2]
+            policy = page_composition(state_value, selected, low, output_mode, options)
+            if policy is None:
+                return (*output, *skipped(8))
+            return (*output, gr.update(value=policy.mode), gr.update(value=policy.threshold),
+                    *advanced_controls(policy, True))
+
         def persisted_mode(*args):
-            return adjust_with_preferences(store, "mode", *args)
+            return persisted("mode", *args)
 
         def persisted_threshold(*args):
-            return adjust_with_preferences(store, "threshold", *args)
+            return persisted("threshold", *args)
 
-        mode.input(persisted_mode, [*policy_prefix, mode, *view_inputs], [*policy_outputs, preference_notice], concurrency_id="workspace", trigger_mode="multiple")
-        threshold.release(persisted_threshold, [*policy_prefix, threshold, *view_inputs], [*policy_outputs, preference_notice], concurrency_id="workspace", trigger_mode="multiple")
+        mode.input(persisted_mode, [*policy_prefix, mode, *view_inputs, batch_advanced],
+                   [*policy_outputs, preference_notice, mode, threshold, *advanced_outputs], concurrency_id="workspace", trigger_mode="multiple")
+        threshold.release(persisted_threshold, [*policy_prefix, threshold, *view_inputs, batch_advanced],
+                          [*policy_outputs, preference_notice, mode, threshold, *advanced_outputs], concurrency_id="workspace", trigger_mode="multiple")
+        def apply_scoped_advanced(*args):
+            values = apply_advanced(store, *args)
+            return (*values, gr.skip() if isinstance(values[0], dict) and "__type__" in values[0] else None)
+        advanced_apply.click(apply_scoped_advanced, [*policy_prefix, batch_advanced, hard, expansion, radius, target, base, *view_inputs],
+                             [state, batch_advanced, original, result, mask, current_mask, wipe, comparison_notice, preference_notice, variant_zip],
+                             concurrency_id="workspace", trigger_mode="multiple")
         variant_save.click(save_scoped, [state, page, recalled_scope], variant_zip, concurrency_id="workspace")
         cancel_button.click(request_cancel, queue=False, show_progress="hidden")
         reset_zoom.click(reset_view, [state, page, recalled_scope, reference, kind],
@@ -850,10 +978,18 @@ def build_app(preferences_path=None):
         pref_inputs = [state, page, recalled_scope, x, y, zoom]
         pref_outputs = [*preference_components.values(), batch_threshold, batch_mode,
                         mode, threshold, cloud_consent, original, result, mask,
-                        current_mask, wipe, comparison_notice, preference_notice]
+                        current_mask, wipe, comparison_notice, preference_notice, batch_advanced, *advanced_outputs]
+
+        def pref_advanced(values, state, selection, recalled, x, y, zoom):
+            selected = decode_page(state, selection)
+            if not scope_matches(state, selection, recalled) or selected != BATCH_SCOPE:
+                return (values["batch_advanced"], *skipped(6))
+            policy = page_composition(state, selected, values["batch_threshold"], values["batch_mode"], values["batch_advanced"])
+            return (values["batch_advanced"], *advanced_controls(policy, True))
 
         def load_preferences(*args):
-            return (*preference_ui_values(store.load(), *args), "已读取本地参数；云端上传授权未保存。")
+            values = store.load()
+            return (*preference_ui_values(values, *args), "已读取本地参数；云端上传授权未保存。", *pref_advanced(values, *args))
 
         def reset_all_preferences(*args):
             try:
@@ -862,7 +998,7 @@ def build_app(preferences_path=None):
             except (OSError, ValueError):
                 values = DEFAULTS
                 message = "已恢复界面默认参数，但本地文件写入失败；请检查存储权限。"
-            return (*preference_ui_values(values, *args), message)
+            return (*preference_ui_values(values, *args), message, *pref_advanced(values, *args))
 
         demo.load(load_preferences, pref_inputs, pref_outputs, concurrency_id="workspace")
         reset_preferences.click(reset_all_preferences, pref_inputs, pref_outputs, concurrency_id="workspace")

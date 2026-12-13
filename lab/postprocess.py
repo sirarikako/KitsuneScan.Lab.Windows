@@ -3,7 +3,7 @@
 Reference: Android Lab 4e08038e794ebd4a0a8c3ccf407dbc439ad7bac5,
 QualityTuning.kt / QualityPostProcessor.kt.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from time import perf_counter
 
 import numpy as np
@@ -127,8 +127,10 @@ def compose(base, restored, score, policy=CompositionConfig(), *, model_input=No
              "added_ink_pixels": count(added), "mask_pixels": {k: count(v) for k, v in masks.items()},
              "effective_dilation_radius": radius, "expansion_ms": expansion_ms,
              "composition_ms": composition_ms,
-             "ink_reference": "model_input" if model_input is not None else "legacy_base",
-             "composition_base": policy.base}
+             "ink_reference": "model_input" if model_input is not None else "legacy_base_unverified_model_input",
+             "composition_base": policy.base, "requested_policy": asdict(policy),
+             "effective_expansion_target": (policy.expansion_target if mode == "hybrid" else
+                 "replacement_only" if mode == "masked" else "hard_erase_only") if radius else None}
     images = {name: value.astype(np.uint8) * 255 for name, value in masks.items()}
     images["composed_inference"] = result
     stats["statistics_ms"] = (perf_counter() - start) * 1000

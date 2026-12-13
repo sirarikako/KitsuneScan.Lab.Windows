@@ -8,6 +8,22 @@ from copy import deepcopy
 from pathlib import Path
 
 from .preprocess import METHODS
+from .pipeline_config import CompositionConfig
+
+ADVANCED_DEFAULTS = {"hard_erase_threshold": 0.8, "expansion_mode": "none",
+                     "dilation_radius": 0, "expansion_target": "replacement_only", "base": "legacy"}
+
+
+def advanced_value(value):
+    if not isinstance(value, dict) or not set(value) <= set(ADVANCED_DEFAULTS):
+        return dict(ADVANCED_DEFAULTS)
+    candidate = {**ADVANCED_DEFAULTS, **value}
+    try:
+        CompositionConfig(**candidate)
+    except (TypeError, ValueError):
+        return dict(ADVANCED_DEFAULTS)
+    return candidate
+
 
 DEFAULTS = {
     "engine_name": "straidr", "max_edge": 0, "use_color": False,
@@ -16,7 +32,7 @@ DEFAULTS = {
     "experiment_methods": ["none"], "window": 51, "offset": 10, "k": 0.2,
     "tile": 512, "preset": "fast", "stitch": "blend", "device": "auto",
     "threads": 0, "cloud_edges": False, "cloud_orient": False,
-    "batch_mode": "full", "batch_threshold": 0.5,
+    "batch_mode": "full", "batch_threshold": 0.5, "batch_advanced": ADVANCED_DEFAULTS,
     "reference": "model_input", "comparison_mode": "side", "kind": "mask",
 }
 
@@ -29,16 +45,18 @@ _CHOICES = {
     "preset": ("fast", "upstream"), "stitch": ("blend", "crop"),
     "device": ("auto", "cpu", "gpu"),
     "threads": (0, 1, 2, 4, 6, 8, 12, 16, 20),
-    "batch_mode": ("full", "masked"),
+    "batch_mode": ("full", "masked", "hard_erase", "hybrid"),
     "reference": ("model_input", "original", "ai_raw"),
     "comparison_mode": ("side", "wipe"),
     "kind": ("mask", "changed", "score", "ai_raw", "model_input",
-             "color_mask", "color_result", "ai_mask", "api_input"),
+             "color_mask", "color_result", "ai_mask", "api_input",
+             "ai_threshold_mask", "ai_replacement_mask", "ai_hard_erase_mask", "ai_expanded_mask",
+             "actual_erased_mask", "added_ink_mask", "composed_inference"),
 }
 _RANGES = {
     "strength": (0, 100, 1), "dilation": (0, 3, 1),
     "window": (11, 151, 2), "offset": (0, 30, 1),
-    "k": (0, 0.5, 0.05), "batch_threshold": (0.05, 0.95, 0.05),
+    "k": (0, 0.5, 0.05), "batch_threshold": (0, 1, 0.05),
 }
 _LISTS = {"colors": ("red", "blue"), "experiment_methods": METHODS}
 _LOCK = threading.RLock()
@@ -46,6 +64,8 @@ _LOCK = threading.RLock()
 
 def valid_value(key, value):
     """Return a canonical valid value or the factory default for this field."""
+    if key == "batch_advanced":
+        return advanced_value(value)
     default = DEFAULTS[key]
     if type(default) is bool:
         return value if type(value) is bool else default
@@ -77,7 +97,14 @@ def valid_value(key, value):
 def sanitize(values):
     if not isinstance(values, dict):
         values = {}
-    return {key: valid_value(key, values.get(key)) for key in DEFAULTS}
+    result = {key: valid_value(key, values.get(key)) for key in DEFAULTS}
+    try:
+        CompositionConfig(result["batch_threshold"], result["batch_mode"], **result["batch_advanced"])
+    except ValueError:
+        # Preserve the user's independent controls; invalid persisted HYBRID
+        # must not execute until a valid threshold pair is explicitly selected.
+        result["batch_mode"] = "full"
+    return result
 
 
 class LabPreferences:
@@ -113,6 +140,7 @@ class LabPreferences:
         with _LOCK:
             values = self.load()
             values.update({key: valid_value(key, value) for key, value in changes.items() if key in DEFAULTS})
+            values = sanitize(values)
             self._write(values)
             return values
 

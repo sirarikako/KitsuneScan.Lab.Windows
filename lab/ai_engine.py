@@ -77,7 +77,8 @@ class StraidrEngine:
                 raise ValueError("Invalid composition")
             object.__setattr__(self, "threshold", self.composition.threshold)
             object.__setattr__(self, "mode", self.composition.mode)
-        CompositionConfig(self.threshold, self.mode) if self.composition is None else self.composition
+        if self.composition is None:
+            CompositionConfig(self.threshold, self.mode)
         InferenceConfig(self.name, self.device, self.threads, self.tile, self.preset, self.stitch)
         ModelInputConfig(self.preprocessing, self.window, self.offset, self.sauvola_k)
         object.__setattr__(self, "requested_device", self.device)

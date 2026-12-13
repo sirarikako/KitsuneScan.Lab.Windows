@@ -44,3 +44,5 @@ W0 不新增 P1/P2、倍率、增强、边缘、导入、ONNX、常驻 worker �
 ## W1 backend checkpoint (not stage acceptance)
 
 CompositionConfig now owns the P1 controls. The same compose() function is used by the worker's compatibility CLI, initial host-side composition, cached preview and cached export. Legacy FULL keeps the threshold mask; spatial output uses effective selected pixels, with separate diagnostic masks and unchanged changed.png semantics. Android-equivalent model-input base requires a proven cached model input. New diagnostics and ink counts are on INFERENCE; the immutable inference snapshot is not rewritten. No claim of Android runtime parity. The remaining W1 UI/persistence work and stage gate must be completed before W2.
+
+W1 UI checkpoint: the four output modes and advanced form are exposed. Advanced parameters apply to the selected page or next-batch scope, using the existing scope token. The next-batch options persist locally and are never written by a current-page edit. The original diagnosis viewer now includes P1 artifacts. W1 remains IN_PROGRESS pending CI and independent cross-platform verification.

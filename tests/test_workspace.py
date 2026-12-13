@@ -145,7 +145,7 @@ def test_preferences_roundtrip_and_only_whitelisted_keys(tmp_path):
     store.update({**changed, "api_key": "SECRET_A", "secret_key": "SECRET_B",
                   "cloud_consent": True, "files": ["/private/photo.png"],
                   "folder": "/private/results", "policies": {"page-001": [0.2, "masked"]}})
-    expected = {**changed, "experiment_methods": ["adaptive", "sauvola"]}
+    expected = {**DEFAULTS, **changed, "experiment_methods": ["adaptive", "sauvola"]}
     assert LabPreferences(path).load() == expected
     raw = path.read_text(encoding="utf-8")
     assert json.loads(raw) == expected
@@ -315,3 +315,30 @@ def test_threshold_rejects_invalid_input_without_mutating_state_or_disk(tmp_path
             assert result == (gr.skip(),) * 12
             assert state["policies"]["page-001"] == (0.3, "full")
             assert store.path.read_bytes() == before
+
+
+def test_p1_advanced_scope_and_persistence(tmp_path, monkeypatch):
+    import gradio as gr
+    from lab.preferences import LabPreferences, ADVANCED_DEFAULTS
+    store = LabPreferences(tmp_path / "prefs.json")
+    state = {"folder": str(tmp_path / "batch"), "pages": ["page-001", "page-002"],
+             "policies": {"page-001": (.5, "hybrid"), "page-002": (.5, "masked")}}
+    monkeypatch.setattr(app, "workspace_render", lambda *args: (None,) * 6)
+    view = ("original", 50, 50, 1, "mask")
+    selection = app.page_key(state, "page-001")
+    fresh = app.scope_key(state, "page-001")
+    form = (.9, "morphological", 2, "both", "model_input")
+    output = app.apply_advanced(store, state, selection, fresh, .5, "full", ADVANCED_DEFAULTS, *form, *view)
+    assert app.page_composition(output[0], "page-001").dilation_radius == 2
+    assert app.page_composition(output[0], "page-002").dilation_radius == 0
+    assert store.load()["batch_advanced"] == ADVANCED_DEFAULTS
+    assert app.apply_advanced(store, state, selection, app.scope_key(state, "page-002"),
+                              .5, "full", ADVANCED_DEFAULTS, *form, *view) == (gr.skip(),) * 9
+    batch = app.apply_advanced(store, state, app.BATCH_SCOPE, app.scope_key(state, app.BATCH_SCOPE),
+                               .5, "hybrid", ADVANCED_DEFAULTS, *form, *view)
+    assert batch[0] == state
+    assert store.load()["batch_advanced"] == batch[1]
+    invalid = app.apply_advanced(store, state, selection, fresh, .5, "full", ADVANCED_DEFAULTS,
+                                 .1, "morphological", 2, "both", "model_input", *view)
+    assert invalid[:8] == (gr.skip(),) * 8
+    assert store.load()["batch_advanced"] == batch[1]
