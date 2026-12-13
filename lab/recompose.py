@@ -3,13 +3,14 @@ import json
 import shutil
 import time
 from pathlib import Path
+from functools import lru_cache
 from uuid import uuid4
 
 import numpy as np
 from PIL import Image
 
 from .pipeline_config import CompositionConfig
-from .artifact_contract import SCORE_SEMANTICS
+from .artifact_contract import SCORE_SEMANTICS, SCHEMA_VERSION
 
 
 def apply_policy(image, restored, score, threshold, mode):
@@ -25,19 +26,38 @@ def apply_policy(image, restored, score, threshold, mode):
     return result, mask.astype(np.uint8) * 255
 
 
+def _score_signature(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=128)
+def _validate_finite_score(path, signature):
+    # Published pages are immutable. Revalidate when file identity changes;
+    # retain only the successful check, not a full array or mmap.
+    score = np.load(path, allow_pickle=False, mmap_mode="r")
+    if not all(np.isfinite(score[y:y + 256]).all() for y in range(0, score.shape[0], 256)):
+        raise ValueError("Invalid cached score values")
+    if _score_signature(path) != signature:
+        raise ValueError("Cached score changed during validation")
+
+
 def cached_inputs(page):
     page = Path(page)
     meta = json.loads((page / "metadata.json").read_text(encoding="utf-8"))
     if meta.get("parameters", {}).get("mask_semantics") != SCORE_SEMANTICS:
         raise ValueError("该结果没有兼容的 AI 识别分数，请重新推理")
-    score = np.load(page / "score.npy", allow_pickle=False, mmap_mode="r")
+    score_path = (page / "score.npy").resolve()
+    signature = _score_signature(score_path)
+    score = np.load(score_path, allow_pickle=False, mmap_mode="r")
     if score.ndim != 2 or score.dtype != np.float32:
         raise ValueError("Invalid cached score")
     h, w = score.shape
     if not h or not w or h * w > 40_000_000:
         raise ValueError("Invalid cached score dimensions")
-    if not all(np.isfinite(score[y:y + 256]).all() for y in range(0, h, 256)):
-        raise ValueError("Invalid cached score values")
+    _validate_finite_score(score_path, signature)
+    if _score_signature(score_path) != signature:
+        raise ValueError("Cached score changed during validation")
     color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
     required = ["original.png", "ai_raw.png"]
     if color_enabled:
@@ -48,11 +68,24 @@ def cached_inputs(page):
                 raise ValueError(f"Cached dimensions mismatch: {name}")
     contract = meta.get("artifact_contract")
     if contract is not None:
-        if contract.get("schema_version") != 1 or contract.get("grids", {}).get("INFERENCE") != {"width": w, "height": h}:
+        if contract.get("schema_version") != SCHEMA_VERSION or contract.get("grids", {}).get("INFERENCE") != {"width": w, "height": h}:
             raise ValueError("Invalid cached grid contract")
         expected = "color_result.png" if color_enabled else "original.png"
         if contract.get("composition_base") != expected:
             raise ValueError("Invalid cached composition base")
+    snapshot = meta.get("inference_snapshot")
+    if snapshot is not None:
+        from .pipeline_config import PipelineConfig
+        config = PipelineConfig.from_dict(meta["pipeline_config"])
+        if (snapshot.get("score_semantics") != SCORE_SEMANTICS
+                or snapshot.get("inference_grid") != {"width": w, "height": h}
+                or snapshot.get("composition_base") != ("color_result.png" if color_enabled else "original.png")
+                or snapshot.get("configuration") != config.inference_identity()
+                or snapshot.get("source_sha256") != meta.get("source_sha256")
+                or snapshot.get("weight_sha256") != meta["parameters"].get("weight_sha256")
+                or snapshot.get("model_revision") != meta["parameters"].get("revision")
+                or snapshot.get("model") != meta.get("engine")):
+            raise ValueError("Invalid inference snapshot identity")
     return meta, score
 
 
