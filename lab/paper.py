@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 from time import perf_counter
 import math
-import cv2
 import numpy as np
 
 
@@ -175,6 +174,7 @@ def analyze(image, check_cancel=lambda:None):
 
 
 def enhance_color(image, config=EnhancementConfig(), check_cancel=lambda:None):
+    import cv2
     h,w=image.shape[:2]
     scale=config.background_edge/max(w,h)
     size=(max(1,math.floor(w*scale+.5)),max(1,math.floor(h*scale+.5)))

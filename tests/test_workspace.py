@@ -259,7 +259,7 @@ def test_build_loads_preferences_and_never_restores_cloud_consent(tmp_path, monk
     assert components["查看方式"].value == "wipe"
     assert components["确认将所选图片上传百度，了解可能扣费"].value is False
     sliders = [b for b in demo.blocks.values() if isinstance(b, gr.Slider)]
-    assert len(sliders) == 9
+    assert len(sliders) == 18
     assert all("lab-commit-slider" in b.elem_classes for b in sliders)
     monkeypatch.setattr(app, "gpu_validated", lambda *args: False)
     assert "不会自动降级" in app.environment_warning("strnet2", "gpu")

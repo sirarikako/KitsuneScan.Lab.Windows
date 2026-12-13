@@ -806,13 +806,13 @@ def build_app(preferences_path=None):
                             ("background_edge",160,640,1,"背景估计最长边"),
                             ("closing_kernel",3,41,2,"闭运算核"),
                             ("smoothing_kernel",3,51,2,"背景平滑核")):
-                            paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label))
+                            paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label,elem_classes=["lab-commit-slider"]))
                         paper_fields.append(gr.Checkbox(value=defaults["sharpen"],label="锐化"))
                         for key,lo,hi,step,label in (
                             ("minimum_sigma",.3,2,.01,"最小 sigma"),("sigma_divisor",800,3200,1,"sigma 分母"),
                             ("amount",0,1.5,.01,"锐化量"),("black_clip",0,.4,.01,"黑点"),
                             ("white_clip",.7,1,.01,"白点"),("gamma",.5,3,.01,"Gamma")):
-                            paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label))
+                            paper_fields.append(gr.Slider(lo,hi,step=step,value=defaults[key],label=label,elem_classes=["lab-commit-slider"]))
                 with gr.Column(visible=defaults["engine_name"] == "opencv" or (defaults["engine_name"] in ("straidr", "strnet2") and defaults["use_color"])) as color_settings:
                     with gr.Row():
                         colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=defaults["colors"], label="擦除颜色")
