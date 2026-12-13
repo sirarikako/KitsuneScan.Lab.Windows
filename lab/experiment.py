@@ -13,6 +13,9 @@ from PIL import Image, ImageOps, __version__ as pillow_version
 from .engines import Engine, difference_mask, run_pipeline, validate_image
 from .baidu import BaiduEngine
 from dataclasses import asdict
+from .pipeline_config import InputConfig, PipelineConfig
+from .artifact_contract import GridSize, artifact_metadata, DIAGNOSTIC_IMAGES, MASK_IMAGES
+from .ai_engine import StraidrEngine
 from .cancellation import ProcessingCancelled, check_cancel
 from .preprocess import resize_for_processing
 
@@ -37,8 +40,7 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
         raise ValueError("Choose 1–20 images")
     if comparison_engines is not None and len(comparison_engines) != len(paths):
         raise ValueError("Comparison engine count mismatch")
-    if max_edge not in (0, 1200, 1600, 2400):
-        raise ValueError("Invalid processing resolution")
+    InputConfig(max_edge)
     root.mkdir(parents=True, exist_ok=True)
     folder = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8])
     folder.mkdir()
@@ -109,6 +111,28 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
                 "changed_pixels": int(np.count_nonzero(changed)) if changed is not None else None, "opencv": cv2.__version__,
                 "numpy": np.__version__, "pillow": pillow_version, "status": "ok",
             }
+            info["artifact_contract"] = artifact_metadata(
+                page, GridSize.from_array(source_image), GridSize.from_array(image),
+                GridSize.from_array(result.image), cloud=cloud,
+                color_enabled=bool(info["parameters"].get("color_preerase")))
+            if isinstance(engine, StraidrEngine):
+                config = PipelineConfig.from_effective_metadata(info["parameters"], max_edge)
+                info["pipeline_config"] = config.to_dict()
+                info["requested_runtime"] = {"device": engine.requested_device,
+                                             "threads": engine.requested_threads}
+                info["inference_snapshot"] = {
+                    "source_sha256": digest,
+                    "model": engine.name,
+                    "model_revision": info["parameters"]["revision"],
+                    "weight_sha256": info["parameters"]["weight_sha256"],
+                    "configuration": config.inference_identity(),
+                    "inference_grid": info["artifact_contract"]["grids"]["INFERENCE"],
+                    "composition_base": info["artifact_contract"]["composition_base"],
+                    "model_input": info["artifact_contract"]["model_input"],
+                    "score_semantics": info["parameters"]["mask_semantics"],
+                    "score_file": "score.npy",
+                    "restored_file": "ai_raw.png",
+                }
             (page / "metadata.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
         except ProcessingCancelled as exc:
             if page.exists():
@@ -131,10 +155,6 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
     if progress:
         progress(len(paths), len(paths), "cancelled" if any(r["status"] in ("cancelled", "skipped") for r in rows) else "complete", 0, 0)
     return folder, rows, archive
-
-
-MASK_IMAGES = {"mask", "changed", "score", "color_mask", "ai_mask"}
-DIAGNOSTIC_IMAGES = MASK_IMAGES | {"ai_raw", "model_input", "color_result", "api_input"}
 
 
 def preview_image(page: Path, name: str, x: float, y: float, zoom: float):
