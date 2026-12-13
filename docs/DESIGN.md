@@ -63,3 +63,5 @@ W2 backend: spatial evaluations use the full inference grid and raw AI evidence.
 W2 UI: connected expansion, residual and noise parameter groups independently expose their controls when active. Explicit Apply updates the current scope, not inference. P1/P2 diagnostic selection uses the current composition while historical diagnostic files remain unchanged.
 
 W3 worker checkpoint: Android rc5 fixed-32-margin Float32 band accumulates per-tile RGB quantized using Double ties-to-even; float_blend is a separate unquantized experiment. Existing crop/blend unchanged. InferenceConfig resolves legacy presets or explicit overrides; scale uses Kotlin positive rounding and explicit host pixel/memory budget.
+
+W4 adds an independent paper configuration and analyzer v2 before inference scaling. Legacy mode preserves all previous methods. Explicit Android modes override the legacy model-input method; AUTO only enhances RAW_LIKE, and UNCERTAIN is a skip. Paper and actual model input diagnostics are stored separately. Enhancement controls use the rc5 ranges; analysis thresholds are exported. Color guard is independently selectable.

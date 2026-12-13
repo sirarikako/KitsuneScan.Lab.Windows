@@ -25,6 +25,7 @@ from .pipeline_config import CompositionConfig, InferenceConfig, ModelInputConfi
 from .artifact_contract import SCORE_SEMANTICS
 from .postprocess import compose
 from .grid import plan_inference, effective_window, resize_rgb, resize_mask
+from .paper import PaperConfig, prepare_paper
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -75,6 +76,7 @@ class StraidrEngine:
     halo_override: int | None = None
     mirror: str = "preset"
     padding: str = "preset"
+    paper: PaperConfig = PaperConfig()
     requested_device: str = field(init=False, repr=False, compare=False)
     requested_threads: int = field(init=False, repr=False, compare=False)
 
@@ -87,6 +89,8 @@ class StraidrEngine:
         if self.composition is None:
             CompositionConfig(self.threshold, self.mode)
         self.inference_config
+        if not isinstance(self.paper, PaperConfig):
+            raise ValueError("Invalid paper config")
         ModelInputConfig(self.preprocessing, self.window, self.offset, self.sauvola_k)
         object.__setattr__(self, "requested_device", self.device)
         object.__setattr__(self, "requested_threads", self.threads)
@@ -128,7 +132,7 @@ class StraidrEngine:
     def metadata(self):
         manifest = json.loads((STR_MANIFEST if self.name == "strnet2" else MANIFEST).read_text(encoding="utf-8"))
         return {"engine": self.name, "threshold": self.threshold, "mode": self.mode,
-                "composition": asdict(self.policy),
+                "composition": asdict(self.policy), "paper": asdict(self.paper),
                 "tile": self.tile, "halo": self.inference_config.halo,
                 "inference_options": self.inference_config.options(),
                 "effective_mirror": self.inference_config.effective_mirror,
@@ -149,8 +153,12 @@ class StraidrEngine:
         config = self.inference_config
         plan = plan_inference(image.shape[1], image.shape[0], config)
         python = self.python()
+        original_base = image
+        paper_started = time.perf_counter()
+        prepared, actual_method, paper_report = prepare_paper(image, self.paper, self.preprocessing, lambda: check_cancel(cancel))
+        paper_seconds = time.perf_counter() - paper_started
         scale_started = time.perf_counter()
-        image = resize_rgb(image, plan.width, plan.height, config.interpolation)
+        image = resize_rgb(prepared, plan.width, plan.height, config.interpolation)
         scale_seconds = time.perf_counter() - scale_started
         inference_original = image
         scaled = (plan.width, plan.height) != (plan.base_width, plan.base_height)
@@ -158,7 +166,13 @@ class StraidrEngine:
         if self.color is not None:
             if progress:
                 progress("color")
-            color_result = self.color.run(image)
+            if self.paper.android_color_guard:
+                detected = self.color.detect(image)
+                if int(np.count_nonzero(detected))*5 > detected.size*2:
+                    raise ValueError("彩笔掩膜覆盖超过40%")
+                color_result = self.color.repair(image, detected)
+            else:
+                color_result = self.color.run(image)
             image = color_result.image
             check_cancel(cancel)
         with tempfile.TemporaryDirectory(prefix="kitsunescan-ai-") as temp:
@@ -167,8 +181,8 @@ class StraidrEngine:
             raw = Path(temp) / "ai_raw.png"
             score_path = Path(temp) / "score.npy"
             window = effective_window(self.window, config.scale, config.scale_window)
-            model_input = preprocess(image, self.preprocessing, self.window, self.offset, self.sauvola_k,
-                                     effective_window=window) if self.preprocessing != "none" else None
+            model_input = preprocess(image, actual_method, self.window, self.offset, self.sauvola_k,
+                                     effective_window=window) if actual_method != "none" else None
             Image.fromarray(image).save(source)
             check_cancel(cancel)
             command = [str(python), "-B", "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
@@ -194,6 +208,8 @@ class StraidrEngine:
                                "score": np.load(score_path, allow_pickle=False)}
             if model_input is not None:
                 diagnostics["model_input"] = model_input
+            elif paper_report is not None:
+                diagnostics["model_input"] = image
             # The main environment owns composition, including OpenCV spatial
             # operations. The Paddle worker continues to support its old CLI.
             evaluated = compose(image, diagnostics["ai_raw"], diagnostics["score"], self.policy,
@@ -207,8 +223,15 @@ class StraidrEngine:
                                     "ai_mask": evaluated.diagnostics["ai_threshold_mask"]})
                 combined = np.maximum(combined, color_result.mask)
                 performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
+            if paper_report is not None:
+                performance["paper_analysis"] = paper_report
+                performance["paper_seconds"] = paper_seconds
+                performance["actual_model_input_method"] = actual_method
+                if paper_report["changed"]:
+                    diagnostics["paper_preprocessed"] = prepared
+                    diagnostics["paper_inference"] = inference_original
             if scaled:
-                diagnostics["inference_original"] = inference_original
+                diagnostics["inference_original"] = resize_rgb(original_base, plan.width, plan.height, config.interpolation) if prepared is not original_base else inference_original
                 diagnostics["combined_inference_mask"] = combined
             restore_started = time.perf_counter()
             result = resize_rgb(evaluated.image, plan.base_width, plan.base_height, config.interpolation)

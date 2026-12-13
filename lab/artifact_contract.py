@@ -61,6 +61,8 @@ REGISTRY = {
         Diagnostic("mask", "识别掩膜", "composition", "BASE", "engine_selected_pixels", True, True, data_type="gray8"),
         Diagnostic("changed", "像素变化", "output", "BASE", "actual_rgb_difference", True, True, data_type="gray8"),
         Diagnostic("score", "手写分数显示", "inference", "INFERENCE", "uncalibrated_score_visualization", nearest=True, data_type="gray8"),
+        Diagnostic("paper_preprocessed", "纸张预处理 BASE", "paper", "BASE", "paper_preprocessed_rgb"),
+        Diagnostic("paper_inference", "纸张处理推理底图", "scale", "INFERENCE", "scaled_paper_rgb"),
         Diagnostic("inference_original", "推理网格原图", "scale", "INFERENCE", "scaled_base_rgb"),
         Diagnostic("combined_inference_mask", "推理网格合并掩膜", "composition", "INFERENCE", "engine_selected_pixels", True, True, data_type="gray8"),
         Diagnostic("ai_raw", "AI 原始输出", "inference", "INFERENCE", "model_restored_rgb"),
@@ -119,7 +121,7 @@ def artifact_metadata(page, source, base, output, cloud=False, color_enabled=Fal
                           "stage": "inference", "grid": "INFERENCE", "data_type": "float32",
                           "semantics": SCORE_SEMANTICS, "is_mask": False, "optional": False,
                           "available": True, "interpolation": None})
-        base_file = "color_result.png" if color_enabled else ("inference_original.png" if inference != base else "original.png")
+        base_file = "color_result.png" if color_enabled else ("paper_inference.png" if (page / "paper_inference.png").is_file() else ("inference_original.png" if inference != base else "original.png"))
         result["composition_base"] = base_file
         result["model_input"] = "model_input.png" if (page / "model_input.png").is_file() else base_file
     # The source is recoverable from original.png only if no resizing occurred.

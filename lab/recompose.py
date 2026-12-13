@@ -76,7 +76,8 @@ def cached_inputs(page):
     scaled = (bw, bh) != (w, h)
     if scaled and (contract is None or contract.get("schema_version") != 2):
         raise ValueError("Scaled cache requires grid contract v2")
-    expected = "color_result.png" if color_enabled else ("inference_original.png" if scaled else "original.png")
+    paper_changed = bool((meta.get("performance") or {}).get("paper_analysis", {}).get("changed"))
+    expected = "color_result.png" if color_enabled else ("paper_inference.png" if paper_changed else ("inference_original.png" if scaled else "original.png"))
     required = ["ai_raw.png", expected]
     if scaled:
         required.append("inference_original.png")
@@ -125,7 +126,7 @@ def _model_input_reference(page, meta, width, height):
         raise ValueError("Inconsistent cached model input source")
     if declared is not None and declared not in ("model_input.png", legacy_base):
         raise ValueError("Invalid cached model input source")
-    method = parameters.get("preprocessing")
+    method = (meta.get("performance") or {}).get("actual_model_input_method", parameters.get("preprocessing"))
     if (page / "model_input.png").is_file():
         if declared is not None and declared != "model_input.png":
             raise ValueError("Inconsistent cached model input artifact")

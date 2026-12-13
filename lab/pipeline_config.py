@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import math
 from numbers import Real, Integral
 from .ai_config import TILE_SIZES, tile_halo
+from .paper import PaperConfig
 
 METHODS = ("none", "normalize", "gray", "clahe", "otsu", "adaptive", "sauvola")
 
@@ -207,6 +208,7 @@ class PipelineConfig:
     inference: InferenceConfig
     composition: CompositionConfig
     color_preerase: ColorPreeraseConfig | None = None
+    paper: PaperConfig = PaperConfig()
 
     @classmethod
     def from_effective_metadata(cls, parameters, max_edge):
@@ -224,6 +226,7 @@ class PipelineConfig:
             inference,
             CompositionConfig.from_parameters(parameters),
             ColorPreeraseConfig.from_legacy(parameters.get("color_preerase")),
+            PaperConfig.from_dict(parameters.get("paper")),
         )
 
     def to_dict(self):
@@ -231,6 +234,9 @@ class PipelineConfig:
         # JSON-native representation, including derived inference options.
         if self.color_preerase is not None:
             value["color_preerase"]["colors"] = list(self.color_preerase.colors)
+        # Preserve default identities of historical snapshots.
+        if self.paper == PaperConfig():
+            value.pop("paper")
         value["schema_version"] = 2
         value["inference"]["halo"] = self.inference.halo
         value["inference"]["effective_mirror"] = self.inference.effective_mirror
@@ -252,7 +258,7 @@ class PipelineConfig:
             raise ValueError("Inconsistent effective inference options")
         return cls(InputConfig(**value["input"]), ModelInputConfig(**value["model_input"]),
                    config, CompositionConfig(**value["composition"]),
-                   ColorPreeraseConfig.from_legacy(value.get("color_preerase")))
+                   ColorPreeraseConfig.from_legacy(value.get("color_preerase")), PaperConfig.from_dict(value.get("paper")))
 
     def inference_identity(self):
         """Configuration-only identity; input/model file hashes are separate."""
