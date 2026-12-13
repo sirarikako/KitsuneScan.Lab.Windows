@@ -51,3 +51,53 @@ def test_cancel():
         analyze(text_page(255),cancel)
     with pytest.raises(RuntimeError,match="cancelled"):
         enhance_color(text_page(255),check_cancel=cancel)
+
+
+@pytest.mark.parametrize("mode,factor", [("auto",1),("auto",1.5),("gaussian_binary",1.5),("none",1)])
+def test_paper_batch_snapshot_and_cache(tmp_path,monkeypatch,mode,factor):
+    import json
+    import zipfile
+    from pathlib import Path
+    from PIL import Image
+    from lab import ai_engine
+    from lab.ai_engine import StraidrEngine
+    from lab.experiment import run_batch
+    from lab.recompose import preview_cached,export_cached
+    from lab.preferences import DEFAULTS
+    from app import PAPER_KEYS,paper_config
+    assert paper_config([DEFAULTS[k] for k in PAPER_KEYS])==PaperConfig()
+    image=text_page(215)[::4,::4].copy()
+    source=tmp_path/"input.png"
+    Image.fromarray(image).save(source)
+    manifest=tmp_path/"manifest.json"
+    manifest.write_text(json.dumps({"weight_sha256":"f"*64}))
+    monkeypatch.setattr(ai_engine,"MANIFEST",manifest)
+    monkeypatch.setattr(StraidrEngine,"python",lambda self:Path("unused"))
+    calls=[]
+    def worker(command,*args,**kwargs):
+        calls.append(command)
+        def path(flag): return Path(command[command.index(flag)+1])
+        with Image.open(path("--model-input") if "--model-input" in command else path("--input")) as im:
+            actual=np.array(im)
+        Image.fromarray(255-actual).save(path("--raw-output"))
+        np.save(path("--score-output"),np.full(actual.shape[:2],.7,np.float32))
+        path("--metrics").write_text("{}")
+    monkeypatch.setattr(ai_engine,"run_worker",worker)
+    engine=StraidrEngine(scale=factor,paper=PaperConfig(mode),preprocessing="sauvola",mode="masked")
+    folder,rows,_=run_batch([source],engine,tmp_path/"runs")
+    assert rows[0]["status"]=="ok",rows
+    page=folder/"page-001"
+    actual=rows[0]["performance"]["paper_analysis"]["actual"]
+    assert actual==("color_enhancement" if mode=="auto" else mode)
+    assert rows[0]["performance"]["actual_model_input_method"]==("adaptive" if mode=="gaussian_binary" else "none")
+    assert rows[0]["artifact_contract"]["model_input"]=="model_input.png"
+    assert rows[0]["artifact_contract"]["composition_base"]==("paper_inference.png" if mode=="auto" else "inference_original.png" if factor!=1 else "original.png")
+    assert rows[0]["inference_snapshot"]["configuration"]["paper"]["mode"]==mode
+    result,mask=preview_cached(page,.5,"masked")
+    with Image.open(page/"result.png") as expected:
+        assert np.array_equal(result,expected)
+    archive=export_cached(page,tmp_path/"variants",.9,"masked")
+    with zipfile.ZipFile(archive) as z:
+        summary=json.loads(z.read("summary.json"))[0]
+        assert summary["inference_snapshot"]==rows[0]["inference_snapshot"]
+    assert len(calls)==1

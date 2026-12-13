@@ -151,15 +151,15 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
         raise gr.Error(str(exc)) from exc
 
 
-def visible_settings(engine_name, use_color, device, methods, experiment_methods=None):
+def visible_settings(engine_name, use_color, device, methods, experiment_methods=None, paper_mode="legacy"):
     ai = engine_name in ("straidr", "strnet2")
     methods = set(effective_methods(methods)) | set(experiment_methods or [])
     return (gr.update(visible=ai), gr.update(visible=ai),
             gr.update(visible=engine_name == "opencv" or (ai and use_color)), gr.update(visible=ai),
             gr.update(visible=ai and device != "gpu"),
-            gr.update(visible=ai and any(m in (methods or []) for m in ("adaptive", "sauvola"))),
-            gr.update(visible=ai and "adaptive" in (methods or [])),
-            gr.update(visible=ai and "sauvola" in (methods or [])))
+            gr.update(visible=ai and (paper_mode=="gaussian_binary" or paper_mode=="legacy" and bool(methods & {"adaptive","sauvola"}))),
+            gr.update(visible=ai and (paper_mode=="gaussian_binary" or paper_mode=="legacy" and "adaptive" in methods)),
+            gr.update(visible=ai and paper_mode=="legacy" and "sauvola" in methods))
 
 
 def cloud_visibility(engine_name):
@@ -1007,15 +1007,10 @@ def build_app(preferences_path=None):
         engine_name.change(cloud_visibility, engine_name, cloud_settings, queue=False)
         engine_name.change(lambda name: gr.update(visible=name != "baidu-v2"), engine_name, preprocess_group, queue=False)
         engine_name.change(lambda: False, None, cloud_consent, queue=False)
-        settings_inputs = [engine_name, use_color, device, methods, experiment_methods]
+        settings_inputs = [engine_name, use_color, device, methods, experiment_methods, paper_fields[0]]
         settings_outputs = [ai_settings, pipeline_settings, color_settings, preprocess_settings, threads, window, offset, k]
         for control in settings_inputs:
             control.change(visible_settings, settings_inputs, settings_outputs, queue=False)
-        def paper_window_visibility(mode, method, experiment):
-            selected = set(effective_methods(method)) | set(experiment or [])
-            return gr.update(visible=mode=="gaussian_binary" or bool(selected & {"adaptive","sauvola"})), gr.update(visible=mode=="gaussian_binary" or "adaptive" in selected)
-        for control in (paper_fields[0], methods, experiment_methods):
-            control.change(paper_window_visibility, [paper_fields[0],methods,experiment_methods], [window,offset], queue=False)
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, runtime_settings, queue=False)
         engine_name.change(lambda name: gr.update(visible=name in ("straidr", "strnet2")), engine_name, experiment_settings, queue=False)
         # Empty experiment selection resets to the explicit no-preprocessing baseline.
